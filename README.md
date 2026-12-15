@@ -87,12 +87,15 @@ Environment variables override the file.
 | `SYNC_HOURS` | 0 | `0` re-reads a list from MDBList only when its cover is about to rotate (one API call per list per rotation). Set e.g. `24` to also sync on a fixed schedule |
 | `IMAGE_SIZE` | `w1280` | Cover size from TMDB: `w780`, `w1280` or `original` |
 | `MIN_BACKDROP_WIDTH` | 1280 | Prefer cover art at least this wide |
+| `CACHE_MAX_MB` | 0 | Size limit for the cover image cache. When exceeded, the oldest images that are not a list's current cover are deleted (they're simply downloaded again if needed). `0` = unlimited |
 | `FALLBACK_TO_TMDB` | true | Shows: use TMDB if TVDB has no background |
 | `CACHE_SECONDS` | 900 | How long browsers and apps may cache a cover. `0` makes them always check with the server first; the image is only re-sent when the pick has changed |
 | `ADMIN_TOKEN` | empty | Enables `/rotate` and `/backdrops/run`. Empty means disabled |
 | `BACKDROPS_ENABLED` | false | Turns on the best-quality backdrop service (see below) |
 | `BACKDROP_ON_DEMAND` | false | Also fetch titles that aren't in your lists when they are requested |
-| `BACKDROP_REFRESH_DAYS` | 30 | How often to re-check for better art. `0` means never |
+| `BACKDROP_REFRESH_DAYS` | 30 | How often to re-check each title for better art. `0` means never |
+| `BACKDROP_CHECK_HOURS` | 6 | How often the backdrop worker wakes up to look for new or stale titles |
+| `BACKDROP_MAX_MB` | 0 | Size limit for the backdrop library. Once reached, no new titles are fetched (logged as a warning, shown as `over_limit` in `/backdrops/status`). Backdrops you pick by hand ignore the limit. `0` = unlimited |
 | `BACKDROP_FANART` | true | Use fanart.tv when `FANART_API_KEY` is set |
 | `BACKDROP_TVDB_MOVIES` | true | Movies: also compare TVDB artwork (found through the IMDb id) |
 | `BACKDROP_PREFER_TEXTLESS` | true | Textless art always beats art with a title on it |
@@ -113,7 +116,7 @@ State and downloaded art live in the `/data` volume.
 | `/backdrop/...` | Best-quality backdrop for a title (see below) |
 | `/backdrops/status` | JSON: backdrop progress, resolution breakdown, disk use |
 | `/backdrops/run?token=<ADMIN_TOKEN>` | Start a backdrop pass now. Add `&force=1` to re-check every title (manual picks are kept) |
-| `/browse` | Backdrop browser page (needs `ADMIN_TOKEN` to load data) |
+| `/browse` | Browser page for backdrops and covers (needs `ADMIN_TOKEN` to load data) |
 
 ## Forcing a refresh
 
@@ -183,7 +186,7 @@ falls back to its own art. Each response includes `X-Backdrop-Size` and `X-Backd
 **Progress and disk use:** `/backdrops/status`. Expect roughly 1 to 1.5 MB per 4K title, so around 1 GB
 for 800 titles.
 
-### Browsing and swapping backdrops
+### Browsing, swapping backdrops and choosing covers
 
 Open `https://covers.example.com/browse` and enter your `ADMIN_TOKEN` (it's kept in that browser tab
 only, and the page itself contains no data until you sign in).
@@ -200,6 +203,28 @@ only, and the page itself contains no data until you sign in).
 
 The browser fetches the candidate previews directly from the TMDB, TVDB and fanart.tv image servers.
 Changes need `ADMIN_TOKEN`; without it the page shows a message and nothing can be changed.
+
+#### Choosing a list's cover
+
+The **Covers** tab shows every list with its current cover and when it next rotates.
+
+- **Click a list** to see its items. Click any title to compare its images (the same comparison as above)
+  and press **Use as cover**. The cover URL serves it immediately.
+- Tick **Keep this cover** to stop that list rotating until you say otherwise. Without it, your pick is
+  simply the new current cover and the normal `ROTATE_HOURS` countdown starts from now.
+- **Resume rotation** ends a kept cover and restarts the countdown. **Pick random now** re-rolls
+  immediately (and also ends a kept cover).
+- The Covers tab works even when `BACKDROPS_ENABLED` is false (the Backdrops tab needs it).
+
+### What the refresh and size settings control
+
+| I want to change... | Setting |
+|---|---|
+| How often each list's cover changes | `ROTATE_HOURS` |
+| How often a list's contents are re-read from MDBList | `SYNC_HOURS` (`0` = only when it rotates) |
+| How often backdrops are re-checked for better art | `BACKDROP_REFRESH_DAYS` (and `BACKDROP_CHECK_HOURS` for how often the worker looks) |
+| Disk used by cover images | `CACHE_MAX_MB` |
+| Disk used by backdrops | `BACKDROP_MAX_MB` |
 
 ## Updating
 

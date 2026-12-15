@@ -43,6 +43,8 @@ ENV_MAP = {
     "BACKDROP_PREFER_TEXTLESS": "backdrop_prefer_textless",
     "BACKDROP_TVDB_MOVIES": "backdrop_tvdb_movies", "FANART_API_KEY": "fanart_api_key",
     "FANART_CLIENT_KEY": "fanart_client_key", "BACKDROP_FANART": "backdrop_fanart",
+    "CACHE_MAX_MB": "cache_max_mb", "BACKDROP_MAX_MB": "backdrop_max_mb",
+    "BACKDROP_CHECK_HOURS": "backdrop_check_hours",
 }
 
 def _num(v):
@@ -62,7 +64,8 @@ def load_config():
         if v not in (None, ""):
             cfg[key] = v
     for k in ("port", "rotate_hours", "sync_hours", "min_backdrop_width", "cache_seconds",
-              "backdrop_refresh_days", "backdrop_cache_seconds"):
+              "backdrop_refresh_days", "backdrop_cache_seconds", "cache_max_mb", "backdrop_max_mb",
+              "backdrop_check_hours"):
         if k in cfg:
             cfg[k] = _num(cfg[k])
     for k in ("fallback_to_tmdb", "backdrops_enabled", "backdrop_prefetch", "backdrop_on_demand",
@@ -99,6 +102,10 @@ def load_config():
     cfg.setdefault("backdrop_tvdb_movies", True)     # movies: also look for TVDB artwork (via IMDb id)
     cfg.setdefault("backdrop_best_of_both", True)    # shows: compare TVDB and TMDB, keep the best
     cfg.setdefault("backdrop_prefer_textless", True) # textless 1080p+ beats 4K with a title burned in
+    cfg.setdefault("cache_max_mb", 0)                # cover art cache size limit (0 = unlimited)
+    cfg.setdefault("backdrop_max_mb", 0)             # backdrop library size limit (0 = unlimited)
+    cfg.setdefault("backdrop_check_hours", 6)        # how often the backdrop worker looks for work
+    cfg["backdrop_check_hours"] = max(0.1, cfg["backdrop_check_hours"])
     cfg.setdefault("cache_seconds", 900)         # 0 = always revalidate (no-cache)
     cfg.setdefault("min_backdrop_width", 1280)
     cfg.setdefault("tvdb_api_key", "")
@@ -502,7 +509,41 @@ def sync_list(key):
 
 def due(key):
     st = STATE["lists"].get(key, {})
-    return not st.get("file") or time.time() - st.get("picked_at", 0) >= PERIOD
+    if not st.get("file"):
+        return True
+    if st.get("pin"):                      # cover chosen by hand and kept: no rotation
+        return False
+    return time.time() - st.get("picked_at", 0) >= PERIOD
+
+def art_trim():
+    """Keep the cover-art cache under CACHE_MAX_MB by deleting the oldest files that
+    are not any list's current cover. They are simply re-downloaded if needed again."""
+    limit = CFG["cache_max_mb"] * 1048576
+    if limit <= 0:
+        return 0
+    keep = {st.get("file") for st in STATE["lists"].values() if st.get("file")}
+    files = [f for f in ART.iterdir() if f.is_file() and f.suffix != ".tmp"]
+    total = sum(f.stat().st_size for f in files)
+    removed = 0
+    for f in sorted(files, key=lambda f: f.stat().st_mtime):
+        if total <= limit:
+            break
+        if f.name in keep:
+            continue
+        try:
+            n = f.stat().st_size
+            f.unlink()
+            total -= n
+            removed += 1
+        except OSError:
+            pass
+    if removed:
+        log.info("art cache: removed %d old files (limit %d MB, now %.1f MB)",
+                 removed, CFG["cache_max_mb"], total / 1048576)
+    if total > limit:
+        log.warning("art cache is %.1f MB, over CACHE_MAX_MB=%d (the rest are current covers)",
+                    total / 1048576, CFG["cache_max_mb"])
+    return removed
 
 def rotate(key, force=False, blocking=True):
     """Pick a new random item if due (or forced). Returns True if a pick happened."""
@@ -543,7 +584,16 @@ def rotate(key, force=False, blocking=True):
                 used.add(ikey(it))
                 st.update(item_key=ikey(it), file=p.name, title=it["title"], year=it.get("year"),
                           picked_at=now, used=sorted(used))
+                if force:
+                    st.pop("pin", None)           # an explicit re-roll resumes normal rotation
+                old = st.pop("custom", None)      # a hand-picked file is no longer needed
+                if old and old != p.name:
+                    try:
+                        (ART / old).unlink()
+                    except OSError:
+                        pass
                 save_state()
+                art_trim()
                 log.info("[%s] new cover: %s", key, it["title"])
                 return True
         log.warning("[%s] no item with usable art found", key)
@@ -975,12 +1025,90 @@ def bd_unpin(it):
     CAND_CACHE.pop(key, None)
     return bd_fetch(it, force=True)
 
+# ---- covers: pick a list's cover by hand
+def cover_item(listkey, itemkey):
+    for it in load_items(listkey):
+        if ikey(it) == itemkey:
+            return it
+    return None
+
+def cover_set(listkey, it, src_id, pin=False):
+    """Download one chosen candidate and make it the list's current cover."""
+    c = next((x for x in bd_cands(it)["cands"] if x["src_id"] == src_id), None)
+    if c is None:
+        c = next((x for x in bd_cands(it, refresh=True)["cands"] if x["src_id"] == src_id), None)
+    if c is None:
+        raise KeyError("that image is no longer offered by its source")
+    if not c["eligible"]:
+        raise ValueError("only 16:9 images can be used")
+    url = c["url"]
+    size = CFG["image_size"]
+    if size != "original" and "image.tmdb.org/t/p/original/" in url:
+        url = url.replace("/t/p/original/", f"/t/p/{size}/")
+    try:
+        data = http_get(url)
+    except Exception as ex:
+        raise Transient(f"download failed: {ex}")
+    ext = _sniff_ext(data)
+    if not ext:
+        raise Transient("downloaded file is not a usable image")
+    fname = f"cover_{listkey}_{ikey(it).replace(':', '_')}{ext}"
+    with LOCK:
+        tmp = ART / (fname + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, ART / fname)
+        st = STATE["lists"].setdefault(listkey, {})
+        old = st.get("custom")
+        if old and old != fname:
+            try:
+                (ART / old).unlink()
+            except OSError:
+                pass
+        used = set(st.get("used", []))
+        used.add(ikey(it))
+        st.update(item_key=ikey(it), file=fname, custom=fname, title=it.get("title"), year=it.get("year"),
+                  picked_at=time.time(), used=sorted(used))
+        if pin:
+            st["pin"] = True
+        else:
+            st.pop("pin", None)
+        save_state()
+        art_trim()
+    log.info("[%s] cover set by hand: %s%s", listkey, it.get("title"), " (kept)" if pin else "")
+    return cover_row(listkey)
+
+def cover_unpin(listkey):
+    with LOCK:
+        st = STATE["lists"].setdefault(listkey, {})
+        st.pop("pin", None)
+        st["picked_at"] = time.time()          # restart the countdown from now
+        save_state()
+    return cover_row(listkey)
+
+def cover_row(k):
+    st = STATE["lists"].get(k, {})
+    return {"key": k, "source": list_defs()[k]["source"], "count": len(load_items(k)),
+            "title": st.get("title"), "year": st.get("year"), "item_key": st.get("item_key"),
+            "pinned": bool(st.get("pin")), "picked_at": st.get("picked_at"),
+            "next": None if st.get("pin") or not st.get("picked_at") else st["picked_at"] + PERIOD,
+            "ver": hashlib.sha1(f'{st.get("file")}{st.get("picked_at")}'.encode()).hexdigest()[:8]}
+
+def cover_items(k):
+    out = []
+    for it in load_items(k):
+        e = BD_INDEX.get(ikey(it)) or {}
+        out.append({"key": ikey(it), "type": it["type"], "title": it.get("title"), "year": it.get("year"),
+                    "has_img": bool(e.get("file")), "ver": hashlib.sha1(str(e.get("src_id")).encode()).hexdigest()[:8],
+                    "current": ikey(it) == STATE["lists"].get(k, {}).get("item_key")})
+    out.sort(key=lambda x: (x["title"] or "").lower())
+    return out
+
 BROWSE_HTML = r'''<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Cover Rotator - Backdrops</title>
+<title>Cover Rotator</title>
 <style>
 :root{--bg:#101216;--panel:#181b21;--line:#2a2f38;--text:#e8eaee;--dim:#8d95a3;--accent:#6ea8fe;--ok:#3ecf8e;--warn:#f5b84b;--bad:#ef6b6b}
 *{box-sizing:border-box}
@@ -1023,36 +1151,46 @@ a{color:var(--accent)}
 #login p{color:var(--dim)}#login input{width:100%;margin:8px 0}
 #toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line);padding:9px 14px;border-radius:8px;display:none;z-index:40}
 .err{color:var(--bad)}
+.tabs{display:flex;gap:4px}.tabs button{border-radius:6px 6px 0 0}.tabs button.on{background:var(--accent);color:#08111f;border-color:var(--accent);font-weight:600}
+.notice{margin:16px;padding:12px 14px;background:var(--panel);border:1px solid var(--line);border-radius:8px;color:var(--dim)}
+#lgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px;padding:16px}
+.items{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px}
+.items .tile .meta{padding:6px 8px}
+.hide{display:none!important}
 </style>
 </head>
 <body>
 <div id="login">
-  <h2 style="margin-top:0">Backdrop browser</h2>
-  <p>Enter your <code>ADMIN_TOKEN</code> to browse and change backdrops. It stays in this browser tab only.</p>
+  <h2 style="margin-top:0">Cover Rotator</h2>
+  <p>Enter your <code>ADMIN_TOKEN</code> to browse backdrops and choose covers. It stays in this browser tab only.</p>
   <input id="tok" type="password" placeholder="ADMIN_TOKEN" autocomplete="off">
   <div id="loginerr" class="err"></div>
   <button class="primary" id="go">Open</button>
 </div>
 
 <header id="bar" style="display:none">
-  <h1>Backdrops</h1>
+  <h1>Cover Rotator</h1>
+  <div class="tabs"><button id="tabB" class="on">Backdrops</button><button id="tabC">Covers</button></div>
+  <span id="bfilters" style="display:contents">
   <input id="q" type="search" placeholder="Search title" size="18">
   <select id="ftype"><option value="">Movies and shows</option><option value="movie">Movies</option><option value="show">Shows</option></select>
   <select id="fres"><option value="">Any resolution</option><option value="4k">4K</option><option value="1440">1440p</option><option value="1080">1080p</option><option value="low">Below 1080p</option><option value="none">No backdrop</option></select>
   <select id="fsrc"><option value="">Any source</option><option value="tmdb">TMDB</option><option value="tvdb">TVDB</option><option value="fanart">fanart.tv</option></select>
   <select id="flist"><option value="">All lists</option></select>
   <label class="chk"><input type="checkbox" id="fpin"> Pinned only</label>
+  </span>
   <span id="count"></span>
 </header>
 
 <div id="grid"></div>
 <div id="pager"></div>
+<div id="lgrid" class="hide"></div>
 
 <div id="overlay"><div id="modal"></div></div>
 <div id="toast"></div>
 
 <script>
-const S = {token: sessionStorage.getItem("cr_token") || "", all: [], page: 0, per: 24, cur: null};
+const S = {token: sessionStorage.getItem("cr_token") || "", all: [], page: 0, per: 24, cur: null, tab: "b", lists: [], hours: 0, bdOn: true, mode: null};
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const tier = w => !w ? "none" : w >= 3800 ? "4k" : w >= 2500 ? "1440" : w >= 1900 ? "1080" : "low";
@@ -1092,13 +1230,91 @@ $("#tok").onkeydown = e => { if (e.key === "Enter") $("#go").click(); };
 
 async function load() {
   try {
-    const d = await api("/api/titles");
-    S.all = d.titles; $("#bar").style.display = "flex"; $("#login").style.display = "none";
-    const lists = [...new Set(S.all.flatMap(t => t.lists))].sort();
-    $("#flist").innerHTML = '<option value="">All lists</option>' + lists.map(l => `<option>${esc(l)}</option>`).join("");
-    render();
+    const L = await api("/api/lists");
+    S.lists = L.lists; S.hours = L.rotate_hours; S.bdOn = L.backdrops;
+    $("#bar").style.display = "flex"; $("#login").style.display = "none";
+    if (S.bdOn) {
+      const d = await api("/api/titles");
+      S.all = d.titles;
+      const lists = [...new Set(S.all.flatMap(t => t.lists))].sort();
+      $("#flist").innerHTML = '<option value="">All lists</option>' + lists.map(l => `<option>${esc(l)}</option>`).join("");
+    } else { S.all = []; S.tab = "c"; }
+    setTab(S.tab);
   } catch (e) { if ($("#login").style.display !== "block") showLogin(e.message); }
 }
+
+function setTab(t) {
+  S.tab = t;
+  $("#tabB").className = t === "b" ? "on" : ""; $("#tabC").className = t === "c" ? "on" : "";
+  $("#bfilters").classList.toggle("hide", t !== "b");
+  $("#grid").classList.toggle("hide", t !== "b"); $("#pager").classList.toggle("hide", t !== "b");
+  $("#lgrid").classList.toggle("hide", t !== "c");
+  if (t === "b") render(); else renderLists();
+}
+$("#tabB").onclick = () => setTab("b"); $("#tabC").onclick = () => setTab("c");
+
+function ago(ts) {
+  if (!ts) return "-"; const m = Math.round((Date.now() / 1000 - ts) / 60);
+  return m < 90 ? m + " min ago" : m < 2880 ? Math.round(m / 60) + " h ago" : Math.round(m / 1440) + " days ago";
+}
+function inH(ts) {
+  const m = Math.round((ts - Date.now() / 1000) / 60);
+  return m <= 0 ? "due now" : m < 120 ? "in " + m + " min" : m < 2880 ? "in " + Math.round(m / 60) + " h" : "in " + Math.round(m / 1440) + " days";
+}
+
+function renderLists() {
+  $("#count").textContent = `${S.lists.length} lists \u00b7 rotates every ${S.hours} h`;
+  $("#lgrid").innerHTML = S.lists.map(l => `
+    <div class="tile" data-list="${esc(l.key)}">
+      <div class="img"><img loading="lazy" src="/cover/${esc(l.key)}.jpg?v=${esc(l.ver)}" alt="" onerror="this.style.display='none'"></div>
+      <div class="meta"><div class="t">${esc(l.key)}</div>
+        <div class="s">${l.title ? esc(l.title) + (l.year ? " (" + esc(l.year) + ")" : "") : "(pending)"} &middot; ${l.count} items</div>
+        <div class="badges">${l.pinned ? '<span class="b pin">kept</span>' : l.next ? `<span class="b">next ${inH(l.next)}</span>` : ""}</div></div></div>`).join("");
+}
+$("#lgrid").onclick = e => { const t = e.target.closest(".tile"); if (t) openList(t.dataset.list); };
+
+async function openList(key) {
+  $("#overlay").style.display = "block";
+  $("#modal").innerHTML = '<p style="color:var(--dim)">Loading...</p>';
+  try {
+    const d = await api("/api/list?key=" + encodeURIComponent(key));
+    S.list = {key, row: d.row, items: d.items, q: S.list && S.list.key === key ? S.list.q : ""};
+    renderList();
+  } catch (e) { $("#modal").innerHTML = `<p class="err">${esc(e.message)}</p><button onclick="closeModal()">Close</button>`; }
+}
+
+function renderList() {
+  const L = S.list, r = L.row, q = (L.q || "").toLowerCase();
+  const items = L.items.filter(i => !q || (i.title || "").toLowerCase().includes(q));
+  $("#modal").innerHTML = `
+    <div class="top"><div><h2>${esc(L.key)}</h2>
+      <div style="color:var(--dim)">Current cover: ${esc(r.title || "none yet")} &middot; picked ${ago(r.picked_at)} &middot; ${r.pinned ? "kept (rotation paused)" : r.next ? "rotates " + inH(r.next) : ""}</div></div>
+      <span style="flex:1"></span>
+      <input id="iq" type="search" placeholder="Search this list" value="${esc(L.q || "")}">
+      <button id="rnd">Pick random now</button>
+      ${r.pinned ? '<button id="resume">Resume rotation</button>' : ""}
+      <button id="close">Close</button></div>
+    <p style="color:var(--dim);margin:0 0 10px">Click a title to compare its images and choose one as this list's cover.</p>
+    <div class="items">${items.map(i => `
+      <div class="tile" data-item="${esc(i.key)}" style="${i.current ? "border-color:var(--ok)" : ""}">
+        <div class="img">${i.has_img ? `<img loading="lazy" src="/bdimg/${esc(i.key.replace(":", "_"))}?v=${esc(i.ver)}" alt="">` : '<div class="none">no preview</div>'}</div>
+        <div class="meta"><div class="t">${esc(i.title)}</div>
+          <div class="s">${i.type === "movie" ? "Movie" : "Show"}${i.year ? " &middot; " + esc(i.year) : ""}${i.current ? " &middot; current" : ""}</div></div></div>`).join("") || '<p style="color:var(--dim)">No matches.</p>'}</div>`;
+  $("#close").onclick = closeModal;
+  const iq = $("#iq"); iq.oninput = () => { L.q = iq.value; const p = iq.selectionStart; renderList(); const n = $("#iq"); n.focus(); n.setSelectionRange(p, p); };
+  $("#rnd").onclick = async () => {
+    $("#rnd").disabled = true; $("#rnd").textContent = "Picking...";
+    try { await api("/api/cover_rotate", {list: L.key}); await refreshLists(); toast("New random cover picked"); openList(L.key); }
+    catch (e) { toast(e.message, true); $("#rnd").disabled = false; $("#rnd").textContent = "Pick random now"; }
+  };
+  if ($("#resume")) $("#resume").onclick = async () => {
+    try { await api("/api/cover_unpin", {list: L.key}); await refreshLists(); toast("Rotation resumed"); openList(L.key); }
+    catch (e) { toast(e.message, true); }
+  };
+  document.querySelectorAll("[data-item]").forEach(t => t.onclick = () => openCompare(t.dataset.item, false, L.key));
+}
+
+async function refreshLists() { const l = await api("/api/lists"); S.lists = l.lists; if (S.tab === "c") renderLists(); }
 
 function filtered() {
   const q = $("#q").value.trim().toLowerCase(), ty = $("#ftype").value, rs = $("#fres").value,
@@ -1133,21 +1349,22 @@ function render() {
 ["q", "ftype", "fres", "fsrc", "flist", "fpin"].forEach(id => $("#" + id).addEventListener("input", () => { S.page = 0; render(); }));
 $("#grid").onclick = e => { const t = e.target.closest(".tile"); if (t) openCompare(t.dataset.key); };
 
-function closeModal() { $("#overlay").style.display = "none"; $("#modal").innerHTML = ""; S.cur = null; }
+function closeModal() { $("#overlay").style.display = "none"; $("#modal").innerHTML = ""; S.cur = null; S.mode = null; }
 $("#overlay").onclick = e => { if (e.target.id === "overlay") closeModal(); };
 document.addEventListener("keydown", e => { if (e.key === "Escape") closeModal(); });
 
-async function openCompare(key, refresh) {
+async function openCompare(key, refresh, listKey) {
+  S.mode = listKey || null;
   $("#overlay").style.display = "block";
   $("#modal").innerHTML = '<p style="color:var(--dim)">Loading every candidate from TMDB, TVDB and fanart.tv...</p>';
   try {
-    S.cur = await api("/api/candidates?key=" + encodeURIComponent(key) + (refresh ? "&refresh=1" : ""));
+    S.cur = await api("/api/candidates?key=" + encodeURIComponent(key) + (S.mode ? "&list=" + encodeURIComponent(S.mode) : "") + (refresh ? "&refresh=1" : ""));
     S.cur.key = key; renderCompare();
   } catch (e) { $("#modal").innerHTML = `<p class="err">${esc(e.message)}</p><button onclick="closeModal()">Close</button>`; }
 }
 
 function card(c, d) {
-  const cur = c.src_id === d.current, auto = c.src_id === d.auto;
+  const cm = !!S.mode, cur = !cm && c.src_id === d.current, auto = c.src_id === d.auto;
   const dims = c.width ? `${c.assumed ? "~" : ""}${c.width}x${c.height}` : "unknown size";
   return `<div class="c ${cur ? "current" : ""} ${c.eligible ? "" : "dim"}">
     <div class="ph"><img loading="lazy" src="${esc(c.thumb || c.url)}" data-full="${esc(c.url)}" onerror="this.onerror=null;this.src=this.dataset.full" alt=""></div>
@@ -1156,7 +1373,7 @@ function card(c, d) {
       <span class="b">${esc(srcLabel[c.source] || c.source)}</span><span class="b k${tier(c.width) === "4k" ? "4" : tier(c.width) === "1440" ? "14" : tier(c.width) === "1080" ? "10" : "low"}">${esc(dims)}</span>
       <span class="b">${c.textless ? "textless" : "lang: " + esc(c.lang)}</span>${c.bytes ? `<span class="b">${mb(c.bytes)}</span>` : ""}
     </div><div class="actions">
-      <button class="primary" data-pick="${esc(c.src_id)}" ${cur || !c.eligible ? "disabled" : ""}>${cur ? "In use" : c.eligible ? "Use this image" : "Not 16:9"}</button>
+      <button class="primary" data-pick="${esc(c.src_id)}" ${cur || !c.eligible ? "disabled" : ""}>${cur ? "In use" : c.eligible ? (cm ? "Use as cover" : "Use this image") : "Not 16:9"}</button>
       <a href="${esc(c.url)}" target="_blank" rel="noopener">full size</a></div></div></div>`;
 }
 
@@ -1164,15 +1381,17 @@ function renderCompare() {
   const d = S.cur, ok = d.candidates.filter(c => c.eligible), bad = d.candidates.filter(c => !c.eligible);
   $("#modal").innerHTML = `
     <div class="top"><div><h2>${esc(d.title)}</h2>
-      <div style="color:var(--dim)">${ok.length} usable candidates${bad.length ? `, ${bad.length} not 16:9` : ""}${d.pinned ? " &middot; manually pinned" : " &middot; chosen automatically"}</div></div>
+      <div style="color:var(--dim)">${S.mode ? `Choosing the cover for <b>${esc(S.mode)}</b>${d.cover_current ? " &middot; this title is the current cover" : ""} &middot; ` : ""}${ok.length} usable candidates${bad.length ? `, ${bad.length} not 16:9` : ""}${S.mode ? "" : d.pinned ? " &middot; manually pinned" : " &middot; chosen automatically"}</div></div>
       <span style="flex:1"></span>
-      ${d.pinned ? '<button id="unpin">Revert to automatic</button>' : ""}
+      ${S.mode ? '<label class="chk"><input type="checkbox" id="keepc"> Keep this cover (stop rotating)</label><button id="back">Back to list</button>' : ""}
+      ${!S.mode && d.pinned ? '<button id="unpin">Revert to automatic</button>' : ""}
       <button id="rescan">Refresh candidates</button><button id="close">Close</button></div>
     ${d.errors.length ? `<p class="err">Some sources failed: ${esc(d.errors.join("; "))}</p>` : ""}
     <div class="cands">${ok.map(c => card(c, d)).join("") || '<p style="color:var(--dim)">No usable 16:9 backdrops found for this title.</p>'}</div>
     ${bad.length ? `<details style="margin-top:14px"><summary style="cursor:pointer;color:var(--dim)">Not 16:9 (cannot be used)</summary><div class="cands" style="margin-top:10px">${bad.map(c => card(c, d)).join("")}</div></details>` : ""}`;
   $("#close").onclick = closeModal;
-  $("#rescan").onclick = () => openCompare(d.key, true);
+  if ($("#back")) $("#back").onclick = () => openList(S.mode);
+  $("#rescan").onclick = () => openCompare(d.key, true, S.mode);
   if ($("#unpin")) $("#unpin").onclick = async () => {
     $("#unpin").disabled = true;
     try { const row = await api("/api/unpin", {key: d.key}); updateRow(row); toast("Reverted to automatic choice"); openCompare(d.key); }
@@ -1180,8 +1399,15 @@ function renderCompare() {
   };
   document.querySelectorAll("[data-pick]").forEach(b => b.onclick = async () => {
     b.disabled = true; b.textContent = "Downloading...";
-    try { const row = await api("/api/pick", {key: d.key, src_id: b.dataset.pick}); updateRow(row); toast("Backdrop swapped"); openCompare(d.key); }
-    catch (e) { toast(e.message, true); b.disabled = false; b.textContent = "Use this image"; }
+    try {
+      if (S.mode) {
+        const lk = S.mode;
+        await api("/api/cover", {list: lk, key: d.key, src_id: b.dataset.pick, pin: $("#keepc").checked});
+        await refreshLists(); toast("Cover updated"); openList(lk);
+      } else {
+        const row = await api("/api/pick", {key: d.key, src_id: b.dataset.pick}); updateRow(row); toast("Backdrop swapped"); openCompare(d.key);
+      }
+    } catch (e) { toast(e.message, true); b.disabled = false; b.textContent = S.mode ? "Use as cover" : "Use this image"; }
   });
 }
 
@@ -1272,7 +1498,7 @@ def bd_resolve(q):
     if e and (e.get("file") or _bd_fresh(e)):
         return e
     it = bd_find_item(q)
-    if not it and CFG["backdrop_on_demand"]:
+    if not it and CFG["backdrop_on_demand"] and not bd_over_limit():
         it = bd_build_item(q)
     if not it:
         return e
@@ -1328,6 +1554,13 @@ def parse_backdrop_request(path_parts, qs):
     q["type"] = t or _norm_type(g("type"))
     return q
 
+def bd_disk_bytes():
+    return sum(f.stat().st_size for f in BD_DIR.iterdir() if f.is_file()) if BD_DIR.exists() else 0
+
+def bd_over_limit():
+    lim = CFG["backdrop_max_mb"] * 1048576
+    return lim > 0 and bd_disk_bytes() >= lim
+
 def bd_status():
     items = bd_catalogue()
     have = [BD_INDEX.get(ikey(i)) for i in items]
@@ -1340,7 +1573,8 @@ def bd_status():
             "res_1440p": sum(1 for e in ok if 2500 <= e["width"] < 3800),
             "res_1080p": sum(1 for e in ok if 1900 <= e["width"] < 2500),
             "res_below_1080p": sum(1 for e in ok if e["width"] < 1900),
-            "disk_mb": round(size / 1e6, 1)}
+            "disk_mb": round(size / 1e6, 1), "limit_mb": CFG["backdrop_max_mb"] or None,
+            "over_limit": bd_over_limit()}
 
 def bd_pass():
     """Fetch/refresh the best backdrop for every title in every list. Returns titles seen."""
@@ -1348,7 +1582,12 @@ def bd_pass():
     todo = [i for i in items if not (ikey(i) in BD_INDEX and _bd_fresh(BD_INDEX[ikey(i)]))]
     if todo:
         log.info("backdrops: %d titles in lists, %d to fetch/refresh", len(items), len(todo))
-    for it in todo:
+    for n, it in enumerate(todo):
+        if n % 5 == 0 and bd_over_limit():
+            log.warning("backdrops: BACKDROP_MAX_MB=%d reached (%.0f MB used) - stopping; "
+                        "raise the limit to fetch the remaining titles", CFG["backdrop_max_mb"],
+                        bd_disk_bytes() / 1048576)
+            break
         try:
             bd_fetch(it)
         except Transient as e:
@@ -1361,7 +1600,7 @@ def bd_pass():
 def bd_worker():
     time.sleep(20)
     while True:
-        wait = 6 * 3600
+        wait = CFG["backdrop_check_hours"] * 3600
         try:
             if bd_pass() == 0:
                 wait = 300                         # lists not synced yet
@@ -1382,6 +1621,10 @@ def worker():
                 rotate(key)
             except Exception as e:
                 log.error("worker error on %s: %s", key, e)
+        try:
+            art_trim()
+        except Exception as e:
+            log.error("art trim error: %s", e)
         time.sleep(600)
 
 # --------------------------------------------------------------------------- web
@@ -1412,25 +1655,57 @@ class H(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj).encode(), "application/json", extra={"Cache-Control": "no-store"})
 
     def _api(self, method, url, parts):
-        if not CFG["backdrops_enabled"]:
-            return self._json(404, {"error": "backdrops are disabled (BACKDROPS_ENABLED)"})
         if not CFG["admin_token"]:
-            return self._json(403, {"error": "Set ADMIN_TOKEN to use the backdrop browser"})
+            return self._json(403, {"error": "Set ADMIN_TOKEN to use the browser"})
         if not self._authed(url):
             return self._json(403, {"error": "Wrong token"})
         q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
         name = parts[1] if len(parts) > 1 else ""
+        if name in ("titles", "pick", "unpin") and not CFG["backdrops_enabled"]:
+            return self._json(404, {"error": "backdrops are disabled (BACKDROPS_ENABLED)"})
         try:
-            if method == "GET" and name == "titles":
-                return self._json(200, bd_titles())
-            if method == "GET" and name == "candidates":
-                it = bd_item_by_key(q.get("key", ""))
-                if not it:
-                    return self._json(404, {"error": "unknown title"})
-                return self._json(200, bd_candidates_view(it, refresh="refresh" in q))
-            if method == "POST" and name in ("pick", "unpin"):
+            body = {}
+            if method == "POST":
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+            if method == "GET" and name == "lists":
+                return self._json(200, {"lists": [cover_row(k) for k in list_defs()],
+                                        "rotate_hours": CFG["rotate_hours"],
+                                        "backdrops": CFG["backdrops_enabled"]})
+            if method == "GET" and name == "list":
+                k = q.get("key", "")
+                if k not in list_defs():
+                    return self._json(404, {"error": "unknown list"})
+                return self._json(200, {"row": cover_row(k), "items": cover_items(k)})
+            if method == "GET" and name == "candidates":
+                lk = q.get("list")
+                it = cover_item(lk, q.get("key", "")) if lk in list_defs() else bd_item_by_key(q.get("key", ""))
+                if not it:
+                    return self._json(404, {"error": "unknown title"})
+                if lk in list_defs():
+                    v = bd_candidates_view(it, refresh="refresh" in q)
+                    v["current"] = None
+                    v["pinned"] = False
+                    v["cover_current"] = STATE["lists"].get(lk, {}).get("item_key") == q.get("key")
+                    return self._json(200, v)
+                return self._json(200, bd_candidates_view(it, refresh="refresh" in q))
+            if method == "POST" and name in ("cover", "cover_rotate", "cover_unpin"):
+                lk = str(body.get("list", ""))
+                if lk not in list_defs():
+                    return self._json(404, {"error": "unknown list"})
+                if name == "cover_unpin":
+                    return self._json(200, cover_unpin(lk))
+                if name == "cover_rotate":
+                    if not rotate(lk, force=True):
+                        return self._json(502, {"error": "could not pick a new cover (see logs)"})
+                    return self._json(200, cover_row(lk))
+                it = cover_item(lk, str(body.get("key", "")))
+                if not it:
+                    return self._json(404, {"error": "that title is not in this list"})
+                return self._json(200, cover_set(lk, it, str(body.get("src_id", "")), bool(body.get("pin"))))
+            if method == "GET" and name == "titles":
+                return self._json(200, bd_titles())
+            if method == "POST" and name in ("pick", "unpin"):
                 it = bd_item_by_key(str(body.get("key", "")))
                 if not it:
                     return self._json(404, {"error": "unknown title"})
@@ -1482,7 +1757,7 @@ class H(BaseHTTPRequestHandler):
                 return self._send(404, b"backdrops disabled", head=head)
             return self._backdrop(url, parts, head)
 
-        if parts[:1] == ["browse"] and CFG["backdrops_enabled"]:
+        if parts[:1] == ["browse"]:
             return self._send(200, BROWSE_HTML.encode(), "text/html; charset=utf-8", head=head,
                               extra={"Cache-Control": "no-store"})
 
@@ -1529,7 +1804,8 @@ class H(BaseHTTPRequestHandler):
             cc = f"public, max-age={secs}" if secs > 0 else "no-cache"
             if self.headers.get("If-None-Match") == etag:
                 return self._send(304, b"", extra={"ETag": etag, "Cache-Control": cc}, head=head)
-            return self._send(200, f.read_bytes(), "image/jpeg", head=head, extra={
+            ctype = {".png": "image/png", ".webp": "image/webp"}.get(f.suffix, "image/jpeg")
+            return self._send(200, f.read_bytes(), ctype, head=head, extra={
                 "ETag": etag, "Cache-Control": cc})
 
         if parts[:1] == ["rotate"] and len(parts) == 2:
