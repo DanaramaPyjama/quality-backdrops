@@ -1,5 +1,195 @@
 # Cover Rotator
 
+Rotating, random landscape "covers" for your [MDBList](https://mdblist.com) lists, plus the
+best-quality backdrop for every title in them.
+
+Each list gets **one permanent URL**. The image behind it switches to a random item from that
+list every 48 hours (configurable). Use the URLs as collection cover images in Plex, Jellyfin,
+Emby, Kometa, dashboards and so on.
+
+- **Movies** use TMDB backdrops (and TVDB artwork where available)
+- **TV shows and anime series** use TVDB backgrounds (falling back to TMDB)
+- Prefers textless art, cycles through every item before repeating, never repeats back to back
+- Covers are only downloaded when an item is picked, so API usage is tiny
+- Optional **best-quality backdrop** service: the highest-resolution, least-compressed textless image
+  for every title in your lists, ready to use as a metadata override
+- Single Python file, standard library only. Multi-arch image (amd64 and arm64)
+
+## Quick start
+
+You need an [MDBList API key](https://mdblist.com/preferences/), a
+[TMDB API key](https://www.themoviedb.org/settings/api) (v3 key or v4 read token), and optionally a
+[TVDB v4 key](https://thetvdb.com/api-information).
+
+Download [`docker-compose.yml`](docker-compose.yml), put your keys in it, edit the `LISTS` block,
+then start it. Everything is configured inside the compose file; there is no separate env file.
+
+**Linux / macOS**
+```bash
+curl -O https://raw.githubusercontent.com/DanaramaPyjama/cover-rotator/main/docker-compose.yml
+nano docker-compose.yml    # add your keys and edit the LISTS block
+docker compose up -d
+docker compose logs -f
+```
+
+**Windows (PowerShell, Docker Desktop)**
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/DanaramaPyjama/cover-rotator/main/docker-compose.yml -OutFile docker-compose.yml
+notepad docker-compose.yml    # add your keys and edit the LISTS block
+docker compose up -d
+docker compose logs -f
+```
+
+Open `http://<host>:8099/` for a preview of every list's current cover.
+
+## Lists
+
+One per line, `key=username/list-slug`. The slug comes from the list's mdblist.com address
+(`mdblist.com/lists/<username>/<slug>`). A slug without the username returns a 404. Lines starting
+with `#` are ignored.
+
+The key becomes the cover URL: `http://<host>:8099/cover/<key>.jpg`
+
+### Next Up and Upcoming
+
+A `LISTS` entry can also point at your MDBList account feeds. These use your API key, so they
+contain *your* shows:
+
+```
+nextup=@upnext                      # shows you're partway through
+upcoming=@upnext/upcoming?days=30   # shows with episodes airing soon
+```
+
+They behave like any other list, so each gets a rotating cover at `/cover/nextup.jpg`. Items are
+shows, identified by the show's own TVDB and TMDB ids. To see the raw feed and what was extracted:
+
+```bash
+docker compose exec cover-rotator python covers.py probe
+```
+
+Prefer a file? Mount a `config.json` (see `config.example.json`) at `/config/config.json`.
+Environment variables override the file.
+
+## Configuration
+
+| Variable | Default | Notes |
+|---|---|---|
+| `MDBLIST_API_KEY` | required | |
+| `TMDB_API_KEY` | required | v3 key or v4 read token |
+| `TVDB_API_KEY` | empty | Without it, shows use TMDB and TVDB backdrops are skipped |
+| `TVDB_PIN` | empty | Only for subscriber-type TVDB keys |
+| `LISTS` | required | `key=username/slug`, one per line |
+| `BASE_URL` | `http://localhost:8099` | Public address, used only to display links |
+| `ROTATE_HOURS` | 48 | How often each cover changes |
+| `SYNC_HOURS` | 0 | `0` re-reads a list from MDBList only when its cover is about to rotate (one API call per list per rotation). Set e.g. `24` to also sync on a fixed schedule |
+| `IMAGE_SIZE` | `w1280` | Cover size from TMDB: `w780`, `w1280` or `original` |
+| `MIN_BACKDROP_WIDTH` | 1280 | Prefer cover art at least this wide |
+| `FALLBACK_TO_TMDB` | true | Shows: use TMDB if TVDB has no background |
+| `CACHE_SECONDS` | 900 | How long browsers and apps may cache a cover. `0` makes them always check with the server first; the image is only re-sent when the pick has changed |
+| `ADMIN_TOKEN` | empty | Enables `/rotate` and `/backdrops/run`. Empty means disabled |
+| `BACKDROPS_ENABLED` | false | Turns on the best-quality backdrop service (see below) |
+| `BACKDROP_ON_DEMAND` | false | Also fetch titles that aren't in your lists when they are requested |
+| `BACKDROP_REFRESH_DAYS` | 30 | How often to re-check for better art. `0` means never |
+| `BACKDROP_TVDB_MOVIES` | true | Movies: also compare TVDB artwork (found through the IMDb id) |
+| `BACKDROP_PREFER_TEXTLESS` | true | Textless art always beats art with a title on it |
+| `BACKDROP_CACHE_SECONDS` | 86400 | Cache lifetime sent with backdrops |
+| `PORT` | 8099 | |
+
+State and downloaded art live in the `/data` volume.
+
+## Endpoints
+
+| URL | Purpose |
+|---|---|
+| `/cover/<key>.jpg` | The rotating cover |
+| `/` | Preview page |
+| `/status` | JSON: current title and next rotation per list |
+| `/health` | Liveness check |
+| `/rotate/<key>?token=<ADMIN_TOKEN>` | Force a re-roll now |
+| `/backdrop/...` | Best-quality backdrop for a title (see below) |
+| `/backdrops/status` | JSON: backdrop progress, resolution breakdown, disk use |
+| `/backdrops/run?token=<ADMIN_TOKEN>` | Start a backdrop pass now. Add `&force=1` to re-check every title |
+
+## Forcing a refresh
+
+Set `ADMIN_TOKEN` in the compose file and recreate the container, then call `/rotate/<key>`. The key
+is the name before the `=` in your `LISTS` entry (e.g. `watchlisttv=username/to-watch` is
+`watchlisttv`).
+
+**Linux / macOS**
+```bash
+curl "https://covers.example.com/rotate/watchlisttv?token=YOUR_TOKEN"
+```
+
+**Windows (PowerShell)**
+```powershell
+Invoke-RestMethod "https://covers.example.com/rotate/watchlisttv?token=YOUR_TOKEN"
+```
+
+It returns `rotated`, and that list's timer restarts from that moment. Reload the cover URL with
+Ctrl+F5, since browsers may cache covers. To see every list's current pick and when it next changes:
+
+```bash
+curl https://covers.example.com/status
+```
+
+`next_rotation` is a Unix timestamp. Keep the token private: it appears in the URL, so it ends up in
+reverse-proxy access logs. You may want to restrict `/rotate` to your LAN.
+
+## Best-quality backdrops
+
+Many metadata addons limit the quality of background art. With `BACKDROPS_ENABLED: "true"`, the app
+walks every title in your lists, gathers all the landscape backdrops from TMDB and TVDB, keeps the
+best one for each title, and serves it at a stable URL you can use as an override.
+
+**How the best image is chosen**
+1. **Textless first.** If a title has any textless backdrop 1280px or wider, only those are considered.
+2. **Highest resolution** next (4K, then 1440p, then 1080p), by exact pixel count.
+3. **At the same resolution, the largest file wins.** A bigger file at identical pixels means less compression.
+4. Community rating is the final tie-break. The source doesn't matter.
+
+Only 16:9-ish images are considered, so posters and banners are ignored. Titles are re-checked every
+`BACKDROP_REFRESH_DAYS`, and an image is only downloaded again if a better one turns up.
+
+**URL patterns**
+```
+/backdrop/<tmdb_id>?type=movie|series
+/backdrop/<imdb_id>
+/backdrop/movie/<tmdb_id>
+/backdrop?tmdb_id=<id>&imdb_id=<id>&type=<type>
+```
+
+`type` matters because TMDB numbers movies and shows separately, so the same number can be a movie
+and a different show. Without `type`, an ambiguous id returns a 404 rather than guessing. IMDb ids are
+unique, so they never need a type. `type` accepts `movie`, `series`, `tv`, `show` or `anime`.
+Placeholders that arrive unfilled (a literal `{...}`, `undefined` and so on) are ignored.
+
+For example, in AIOMetadata's artwork override:
+```
+https://covers.example.com/backdrop/{tmdb_id}?type={type}
+```
+
+Titles that aren't in your lists return a 404 unless `BACKDROP_ON_DEMAND` is on, so the client
+falls back to its own art. Each response includes `X-Backdrop-Size` and `X-Backdrop-Source` headers.
+
+**Progress and disk use:** `/backdrops/status`. Expect roughly 1 to 1.5 MB per 4K title, so around 1 GB
+for 800 titles.
+
+## Updating
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+Your covers, backdrops and rotation schedule are kept in the `/data` volume, so updates and restarts
+don't re-roll anything.
+
+## Behind a reverse proxy
+
+Point your proxy (Traefik, Caddy, nginx) at port 8099 and set `BASE_URL` to the public HTTPS
+address. Covers and backdrops are safe to expose. `/rotate` and `/backdrops/run` stay off unless
+`ADMIN_TOKEN` is set.
+
 ## FAQ
 
 <details>
@@ -17,7 +207,7 @@ Yes, feel free to use the code under the terms of the licence. It's provided fre
 <details>
 <summary><strong>Is it secure?</strong></summary>
 
-I built this for myself, running on a private network, so there are no security controls baked in. It's designed for a single user who configures it with environment variables. The web front end shows your lists, the cover images and the media names, and that's about it. The only protected action is `/rotate`, which needs the `ADMIN_TOKEN`.
+I built this for myself, running on a private network, so there are no security controls baked in. It's designed for a single user who configures it with environment variables. The web front end shows your lists, the cover images and the media names, and that's about it. The only protected actions are `/rotate` and `/backdrops/run`, which need the `ADMIN_TOKEN`.
 </details>
 
 <details>
@@ -29,7 +219,7 @@ None, I built it for personal use. Use it, fork it, do what you like. I won't be
 <details>
 <summary><strong>Why are the environment variables in the compose file?</strong></summary>
 
-That's just how I prefer to do things. Organise it however you like. The compose file works on its own as it is, with no separate config file needed.
+That's just how I prefer to do things. Organise it however you like. The compose file works on its own as it is, with no separate config or env file needed.
 </details>
 
 ### AIOMetadata / AIOStreams
@@ -40,9 +230,8 @@ That's just how I prefer to do things. Organise it however you like. The compose
 Yes:
 
 1. Make sure you're using AIOM's **poster proxy** settings.
-2. Add your subdomain (for example `covers.yourdomain.com`) to AIOM's **image cache** as an exception.  This 
-3. Consider reducing the cache time in that exception to 12 or 24 hours.  Or nothing if you want...
-4. If you sue the AIOS app, you may want to turn off the settings > Cache > Artwork etting too.
+2. Add your subdomain (for example `covers.yourdomain.com`) to AIOM's **image cache** as an exception.
+3. Consider reducing the cache time to 12 or 24 hours.
 </details>
 
 <details>
@@ -51,116 +240,23 @@ Yes:
 If AIOMetadata is an addon in AIOStreams, you may also want to stop AIOStreams caching catalogues for addons.
 </details>
 
-### Cover rotator main
-
-Rotating, random landscape AIOMetadata "covers" for your [MDBList](https://mdblist.com) list-based collections.
-Each list gets **one permanent URL**; the image behind it switches to a random item
-from that list every 48 hours (configurable). Use the URLs as collection cover images
-in AIOM
-
-<img width="1722" height="1013" alt="image" src="https://github.com/user-attachments/assets/ebae10c8-ad42-4053-8dc0-2131b9fde9d4" />
-
-
-
-<img width="536" height="1021" alt="image" src="https://github.com/user-attachments/assets/c13a229c-e978-4216-a565-2d0165567408" />
-
-
-
-- **Movies** → TMDB backdrops
-- **TV shows & anime series** → TVDB backgrounds (falls back to TMDB if TVDB has none)
-- Prefers textless art, cycles through every item before repeating, never repeats back-to-back
-- Art is only downloaded when an item is picked, so API usage is tiny
-- Single Python file, standard library only. Multi-arch image (amd64 + arm64)
-
-## Quick start
-
-You need: an [MDBList API key](https://mdblist.com/preferences/), a
-[TMDB API key](https://www.themoviedb.org/settings/api) (v3 key or v4 read token), and
-optionally a [TVDB v4 key](https://thetvdb.com/api-information).
-
-**Linux / macOS**
-```bash
-curl -O https://raw.githubusercontent.com/DanaramaPyjama/cover-rotator/main/docker-compose.yml
-curl -o .env https://raw.githubusercontent.com/DanaramaPyjama/cover-rotator/main/.env.example
-nano .env                  # add your keys
-nano docker-compose.yml    # edit the LISTS block
-docker compose up -d
-docker compose logs -f
-```
-
-**Windows (PowerShell, Docker Desktop)**
-```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/DanaramaPyjama/cover-rotator/main/docker-compose.yml -OutFile docker-compose.yml
-Invoke-WebRequest https://raw.githubusercontent.com/DanaramaPyjama/cover-rotator/main/.env.example -OutFile .env
-notepad .env                  # add your keys
-notepad docker-compose.yml    # edit the LISTS block
-docker compose up -d
-docker compose logs -f
-```
-
-Open `http://<host>:8099/` for a preview of every list's current cover.
-
-## Lists
-
-One per line, `key=username/list-slug`. The slug is from the list's mdblist.com address
-(`mdblist.com/lists/<username>/<slug>`). A slug without the username will 404.
-
-The key becomes the URL: `http://<host>:8099/cover/<key>.jpg`
-
-Prefer a file? Mount a `config.json` (see `config.example.json`) at `/config/config.json`.
-Environment variables override the file.
-
-## Configuration
-
-| Variable | Default | Notes |
-|---|---|---|
-| `MDBLIST_API_KEY` | required | |
-| `TMDB_API_KEY` | required | v3 key or v4 read token |
-| `TVDB_API_KEY` | empty | Without it, shows use TMDB |
-| `TVDB_PIN` | empty | Only for subscriber-type TVDB keys |
-| `LISTS` | required | `key=username/slug`, one per line |
-| `BASE_URL` | `http://localhost:8099` | Public address, used only to display links |
-| `ROTATE_HOURS` | 48 | How often each cover changes |
-| `CACHE_SECONDS` | 900 | How long browsers/apps may cache a cover. `0` = always check with the server first (`no-cache`); the image is only re-sent when the pick has changed |
-| `SYNC_HOURS` | 0 | `0` = re-read a list from MDBList only when its cover is about to rotate (one API call per list per rotation). Set e.g. `24` to also sync on a fixed schedule |
-| `IMAGE_SIZE` | `w1280` | TMDB size: `w780`, `w1280`, `original` |
-| `FALLBACK_TO_TMDB` | true | Shows: use TMDB if TVDB has no background |
-| `ADMIN_TOKEN` | empty | Enables `/rotate`; empty = disabled |
-| `PORT` | 8099 | |
-
-State and downloaded art live in the `/data` volume.
-
-## Endpoints
-
-| URL | Purpose |
-|---|---|
-| `/cover/<key>.jpg` | The rotating cover |
-| `/` | Preview page |
-| `/status` | JSON: current title and next rotation per list |
-| `/health` | Liveness check |
-| `/rotate/<key>?token=<ADMIN_TOKEN>` | Force a re-roll now |
-
-## Behind a reverse proxy
-
-Point your proxy (Traefik, Caddy, nginx) at port 8099 and set `BASE_URL` to the public
-HTTPS address. Covers are safe to expose; `/rotate` stays off unless `ADMIN_TOKEN` is set.
-
 ## Notes
 
-- Media apps may cache cover images. If a collection doesn't pick up a new cover, refresh
-  its image in the app. The server is serving the new one.
-- Anime **movies** use TMDB (MDBList gives no TVDB ID for movies).
+- Media apps may cache cover images. If a collection doesn't pick up a new cover, refresh its image
+  in the app. The server is serving the new one.
+- Anime **movies** use TMDB for covers (MDBList gives no TVDB id for movies).
 - Needs outbound access to `api.mdblist.com`, `api.themoviedb.org`, `image.tmdb.org`,
-  `api4.thetvdb.com`, `artworks.thetvdb.com`.
-- Data volume is written as UID 1000. For a bind mount, `chown 1000:1000` the folder.
+  `api4.thetvdb.com` and `artworks.thetvdb.com`.
+- The data volume is written as UID 1000. For a bind mount, `chown 1000:1000` the folder.
 
 ## Publishing your own fork
 
-Push to GitHub; the included workflow builds and publishes
-`ghcr.io/<you>/cover-rotator` on every push to `main` and on `v*` tags.
-After the first run, set the package to **Public** (GitHub profile → Packages →
-cover-rotator → Package settings) so others can pull it without logging in.
+Push to GitHub; the included workflow builds and publishes `ghcr.io/<you>/cover-rotator` on every
+push to `main` and on `v*` tags. After the first run, set the package to **Public** (GitHub profile,
+Packages, cover-rotator, Package settings) so others can pull it without logging in. Image names
+must be lowercase.
 
 ## Credits
 
-Data from MDBList, TMDB and TVDB. Credits to AIOMetadata for providing an awesome platform
+Data from MDBList, TMDB and TVDB. This product uses the TMDB API but is not endorsed or certified
+by TMDB.
