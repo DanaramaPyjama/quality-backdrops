@@ -13,13 +13,20 @@ services:
       BASE_URL: ${BASE_URL:-http://localhost:8099}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       ROTATE_HOURS: ${ROTATE_HOURS:-48}
-      CACHE_SECONDS: ${CACHE_SECONDS:-900}
       SYNC_HOURS: ${SYNC_HOURS:-0}
+      CACHE_SECONDS: ${CACHE_SECONDS:-900}
+      IMAGE_SIZE: ${IMAGE_SIZE:-w1280}
+      MIN_BACKDROP_WIDTH: ${MIN_BACKDROP_WIDTH:-1280}
+      BACKDROPS_ENABLED: ${BACKDROPS_ENABLED:-false}
+      BACKDROP_ON_DEMAND: ${BACKDROP_ON_DEMAND:-false}
+      BACKDROP_REFRESH_DAYS: ${BACKDROP_REFRESH_DAYS:-30}
       # one list per line:  key=mdblist-username/list-slug
       LISTS: |
         horror=yourusername/horror-films
         comedy=yourusername/comedy-films
         anime=yourusername/anime-watchlist
+        nextup=@upnext
+        upcoming=@upnext/upcoming?days=30
     volumes:
       - cover-data:/data
 
