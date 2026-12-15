@@ -1125,7 +1125,9 @@ def bd_candidates_view(it, refresh=False):
     th = e.get("th") or {}
     return {"title": it.get("title"), "current": e.get("src_id"), "pinned": bool(e.get("pin")),
             "auto": r["auto"], "errors": r["errors"], "candidates": rows,
-            "thumbs": thumbs_ok(), "thumb_current": th.get("src_id"), "thumb_pinned": bool(th.get("pin")),
+            "thumbs": thumbs_ok(), "thumb_current": th.get("src_id"),
+            "thumb_size": f'{th.get("width")}x{th.get("height")}' if th.get("width") else None,
+            "thumb_kb": round(th.get("bytes", 0) / 1024) if th.get("bytes") else None, "thumb_pinned": bool(th.get("pin")),
             "thumb_same": bool(th.get("same"))}
 
 def bd_pick(it, src_id):
@@ -1731,7 +1733,7 @@ function card(c, d) {
   return `<div class="c ${cur ? "current" : ""} ${tcur ? "thcur" : ""} ${c.eligible ? "" : "dim"}">
     <div class="ph"><img loading="lazy" src="${esc(c.thumb || c.url)}" data-full="${esc(c.url)}" onerror="this.onerror=null;this.src=this.dataset.full" alt=""></div>
     <div class="body"><div class="row">
-      ${cur ? '<span class="b cur">backdrop in use</span>' : ""}${tcur ? '<span class="b th">thumbnail in use</span>' : ""}${auto ? '<span class="b auto">auto pick</span>' : ""}
+      ${cur ? '<span class="b cur">backdrop in use</span>' : ""}${tcur ? '<span class="b th">thumbnail in use (source image, saved smaller)</span>' : ""}${auto ? '<span class="b auto">auto pick</span>' : ""}
       <span class="b">${esc(srcLabel[c.source] || c.source)}</span><span class="b k${tier(c.width) === "4k" ? "4" : tier(c.width) === "1440" ? "14" : tier(c.width) === "1080" ? "10" : "low"}">${esc(dims)}</span>
       <span class="b">${c.textless ? "textless" : "lang: " + esc(c.lang)}</span>${c.bytes ? `<span class="b">${mb(c.bytes)}</span>` : ""}
     </div><div class="actions">
@@ -1744,7 +1746,7 @@ function renderCompare() {
   const d = S.cur, ok = d.candidates.filter(c => c.eligible), bad = d.candidates.filter(c => !c.eligible);
   $("#modal").innerHTML = `
     <div class="top"><div><h2>${esc(d.title)}</h2>
-      <div style="color:var(--dim)">${S.mode ? `Choosing the cover for <b>${esc(S.mode)}</b>${d.cover_current ? " &middot; this title is the current cover" : ""} &middot; ` : ""}${ok.length} usable candidates${bad.length ? `, ${bad.length} not 16:9` : ""}${S.mode ? "" : d.pinned ? " &middot; backdrop pinned" : " &middot; backdrop chosen automatically"}${!S.mode && d.thumbs ? ` &middot; thumbnail ${d.thumb_pinned ? "pinned" : "automatic"}${d.thumb_same ? " (same picture as backdrop)" : ""}` : ""}</div></div>
+      <div style="color:var(--dim)">${S.mode ? `Choosing the cover for <b>${esc(S.mode)}</b>${d.cover_current ? " &middot; this title is the current cover" : ""} &middot; ` : ""}${ok.length} usable candidates${bad.length ? `, ${bad.length} not 16:9` : ""}${S.mode ? "" : d.pinned ? " &middot; backdrop pinned" : " &middot; backdrop chosen automatically"}${!S.mode && d.thumbs ? ` &middot; thumbnail ${d.thumb_pinned ? "pinned" : "automatic"}${d.thumb_same ? " (same picture as backdrop)" : ""}${d.thumb_size ? ` &middot; saved file ${d.thumb_size}, ${d.thumb_kb} KB` : ""}` : ""}</div></div>
       <span style="flex:1"></span>
       ${S.mode ? '<label class="chk"><input type="checkbox" id="keepc"> Keep this cover (stop rotating)</label><button id="back">Back to list</button>' : ""}
       ${!S.mode && d.thumb_pinned ? '<button id="unth" class="th2">Thumbnail: automatic</button>' : ""}
@@ -2153,6 +2155,9 @@ class H(BaseHTTPRequestHandler):
                "X-Backdrop-Size": f"{e.get('width')}x{e.get('height')}", "X-Backdrop-Source": str(e.get("source"))}
         if thumb:
             hdr["X-Thumb-Fallback"] = "1" if fallback else "0"
+            if not fallback:                              # report the thumbnail's own size, not the backdrop's
+                hdr["X-Backdrop-Size"] = f"{th.get('width')}x{th.get('height')}"
+                hdr["X-Backdrop-Source"] = str(th.get("source"))
         if self.headers.get("If-None-Match") == etag:
             return self._send(304, b"", extra=hdr, head=head)
         ctype = {".png": "image/png", ".webp": "image/webp"}.get(f.suffix, "image/jpeg")
