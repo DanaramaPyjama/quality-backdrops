@@ -14,7 +14,9 @@ Emby, Kometa, dashboards and so on.
 - Optional **best-quality backdrop** service: the highest-resolution, least-compressed textless image
   for every title in your lists, ready to use as a metadata override
 - A **browser page** to see every backdrop, compare every candidate from every source, and swap in a different one
-- Single Python file, standard library only. Multi-arch image (amd64 and arm64)
+- Single Python file (Pillow is the only dependency, for thumbnails). Multi-arch image (amd64 and arm64)
+
+![The /browse page: every backdrop with its thumbnail shown as a purple inset](docs/browse.jpg)
 
 ## Quick start
 
