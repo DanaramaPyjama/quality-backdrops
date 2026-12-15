@@ -96,6 +96,10 @@ Environment variables override the file.
 | `BACKDROP_REFRESH_DAYS` | 30 | How often to re-check each title for better art. `0` means never |
 | `BACKDROP_CHECK_HOURS` | 6 | How often the backdrop worker wakes up to look for new or stale titles |
 | `BACKDROP_MAX_MB` | 0 | Size limit for the backdrop library. Once reached, no new titles are fetched (logged as a warning, shown as `over_limit` in `/backdrops/status`). Backdrops you pick by hand ignore the limit. `0` = unlimited |
+| `THUMBS_ENABLED` | true | Make small thumbnails served at `/thumb/...` (see below) |
+| `THUMB_WIDTH` | 780 | Thumbnail width in pixels |
+| `THUMB_QUALITY` | 85 | Thumbnail JPEG quality |
+| `THUMB_DIFFERENT` | true | Thumbnail is a different picture from the backdrop. `false` just shrinks the backdrop |
 | `BACKDROP_FANART` | true | Use fanart.tv when `FANART_API_KEY` is set |
 | `BACKDROP_TVDB_MOVIES` | true | Movies: also compare TVDB artwork (found through the IMDb id) |
 | `BACKDROP_PREFER_TEXTLESS` | true | Textless art always beats art with a title on it |
@@ -109,11 +113,12 @@ State and downloaded art live in the `/data` volume.
 | URL | Purpose |
 |---|---|
 | `/cover/<key>.jpg` | The rotating cover |
-| `/` | Preview page |
+| `/` | Redirects to `/browse` |
 | `/status` | JSON: current title and next rotation per list |
 | `/health` | Liveness check |
 | `/rotate/<key>?token=<ADMIN_TOKEN>` | Force a re-roll now |
 | `/backdrop/...` | Best-quality backdrop for a title (see below) |
+| `/thumb/...` | Small thumbnail for a title, a different picture from its backdrop (same URL patterns as `/backdrop`) |
 | `/backdrops/status` | JSON: backdrop progress, resolution breakdown, disk use |
 | `/backdrops/run?token=<ADMIN_TOKEN>` | Start a backdrop pass now. Add `&force=1` to re-check every title (manual picks are kept) |
 | `/browse` | Browser page for backdrops and covers (needs `ADMIN_TOKEN` to load data) |
@@ -186,6 +191,28 @@ falls back to its own art. Each response includes `X-Backdrop-Size` and `X-Backd
 **Progress and disk use:** `/backdrops/status`. Expect roughly 1 to 1.5 MB per 4K title, so around 1 GB
 for 800 titles.
 
+### Thumbnails
+
+Every title also gets a **thumbnail**: a small (780px wide by default, roughly 10 to 100 KB) image at a
+parallel URL.
+
+| Image | URL | Typical size |
+|---|---|---|
+| Backdrop | `/backdrop/{tmdb_id}?type={type}` | up to 4K |
+| Thumbnail | `/thumb/{tmdb_id}?type={type}` | 780px wide |
+
+The URL accepts the same forms as `/backdrop`. Use it wherever an app asks for a small landscape image.
+
+By default the thumbnail is **a different picture from the backdrop**, so a title looks different on a
+list card than on its detail page. The app picks the next-best textless image and rejects anything that
+is the same picture as the backdrop (even when it comes from another source at another resolution). If a
+title only has one usable image, the thumbnail is that image made smaller. Set `THUMB_DIFFERENT: "false"`
+to always shrink the backdrop instead.
+
+If a thumbnail hasn't been built yet, `/thumb/...` serves the backdrop in the meantime (response header
+`X-Thumb-Fallback: 1`). Thumbnails need Pillow, which the Docker image includes. Without it, thumbnails
+are switched off.
+
 ### Browsing, swapping backdrops and choosing covers
 
 Open `https://covers.example.com/browse` and enter your `ADMIN_TOKEN` (it's kept in that browser tab
@@ -198,7 +225,9 @@ only, and the page itself contains no data until you sign in).
   textless or language, file size, which one is **in use** and which the automatic rules would pick.
 - **Use this image** downloads that candidate, serves it from the same `/backdrop/...` URL straight
   away, and **pins** it. Pinned titles are never replaced by automatic passes or forced re-checks.
-- **Revert to automatic** removes the pin and re-runs the normal selection.
+- **Use as thumbnail** does the same for the thumbnail. Backdrop and thumbnail show different badges
+  (green and purple), and each grid tile shows the thumbnail as a small purple-bordered inset.
+- **Backdrop: automatic** and **Thumbnail: automatic** remove the pin and re-run the normal selection.
 - Images that aren't 16:9 are listed but can't be selected.
 
 The browser fetches the candidate previews directly from the TMDB, TVDB and fanart.tv image servers.
@@ -216,6 +245,21 @@ The **Covers** tab shows every list with its current cover and when it next rota
   immediately (and also ends a kept cover).
 - The Covers tab works even when `BACKDROPS_ENABLED` is false (the Backdrops tab needs it).
 
+#### Maintenance tab
+
+Everything you'd otherwise do with URLs or the terminal:
+
+- **Get new covers** for every list now, optionally purging the cover cache first so images are
+  downloaded again, and optionally including covers you chose to keep.
+- **Purge cover cache** deletes cached images that no list is showing right now.
+- **Re-read lists** from MDBList.
+- **Re-check all backdrops** for better images (hand picks are kept).
+- **Rebuild thumbnails** (hand-picked ones are kept).
+- **Purge and re-download all backdrops** starts from scratch. It asks you to confirm first, and titles
+  where you picked an image by hand are kept.
+
+The tab also shows disk use for the cover cache, backdrops and thumbnails, against any limits you set.
+
 ### What the refresh and size settings control
 
 | I want to change... | Setting |
@@ -224,7 +268,7 @@ The **Covers** tab shows every list with its current cover and when it next rota
 | How often a list's contents are re-read from MDBList | `SYNC_HOURS` (`0` = only when it rotates) |
 | How often backdrops are re-checked for better art | `BACKDROP_REFRESH_DAYS` (and `BACKDROP_CHECK_HOURS` for how often the worker looks) |
 | Disk used by cover images | `CACHE_MAX_MB` |
-| Disk used by backdrops | `BACKDROP_MAX_MB` |
+| Disk used by backdrops and thumbnails | `BACKDROP_MAX_MB` |
 
 ## Updating
 

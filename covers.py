@@ -17,7 +17,7 @@ Commands:
   covers.py probe              show the raw shape of MDBList's Next Up / Upcoming feeds
   covers.py backdrops          one best-quality backdrop pass (prefer POST /backdrops/run while serving)
 """
-import json, os, random, re, sys, time, threading, logging, hashlib, hmac
+import io, json, os, random, re, sys, time, threading, logging, hashlib, hmac
 from concurrent.futures import ThreadPoolExecutor
 import urllib.request, urllib.parse, urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -44,7 +44,8 @@ ENV_MAP = {
     "BACKDROP_TVDB_MOVIES": "backdrop_tvdb_movies", "FANART_API_KEY": "fanart_api_key",
     "FANART_CLIENT_KEY": "fanart_client_key", "BACKDROP_FANART": "backdrop_fanart",
     "CACHE_MAX_MB": "cache_max_mb", "BACKDROP_MAX_MB": "backdrop_max_mb",
-    "BACKDROP_CHECK_HOURS": "backdrop_check_hours",
+    "BACKDROP_CHECK_HOURS": "backdrop_check_hours", "THUMBS_ENABLED": "thumbs_enabled",
+    "THUMB_WIDTH": "thumb_width", "THUMB_QUALITY": "thumb_quality", "THUMB_DIFFERENT": "thumb_different",
 }
 
 def _num(v):
@@ -65,11 +66,11 @@ def load_config():
             cfg[key] = v
     for k in ("port", "rotate_hours", "sync_hours", "min_backdrop_width", "cache_seconds",
               "backdrop_refresh_days", "backdrop_cache_seconds", "cache_max_mb", "backdrop_max_mb",
-              "backdrop_check_hours"):
+              "backdrop_check_hours", "thumb_width", "thumb_quality"):
         if k in cfg:
             cfg[k] = _num(cfg[k])
     for k in ("fallback_to_tmdb", "backdrops_enabled", "backdrop_prefetch", "backdrop_on_demand",
-              "backdrop_best_of_both", "backdrop_prefer_textless", "backdrop_tvdb_movies", "backdrop_fanart"):
+              "backdrop_best_of_both", "backdrop_prefer_textless", "backdrop_tvdb_movies", "backdrop_fanart", "thumbs_enabled", "thumb_different"):
         if isinstance(cfg.get(k), str):
             cfg[k] = cfg[k].strip().lower() not in ("0", "false", "no", "off", "")
     # LISTS env: "key=username/slug" entries separated by newlines or commas
@@ -106,6 +107,10 @@ def load_config():
     cfg.setdefault("backdrop_max_mb", 0)             # backdrop library size limit (0 = unlimited)
     cfg.setdefault("backdrop_check_hours", 6)        # how often the backdrop worker looks for work
     cfg["backdrop_check_hours"] = max(0.1, cfg["backdrop_check_hours"])
+    cfg.setdefault("thumbs_enabled", True)           # small /thumb/... images (needs Pillow)
+    cfg.setdefault("thumb_width", 780)               # thumbnail width in pixels
+    cfg.setdefault("thumb_quality", 85)              # JPEG quality of thumbnails
+    cfg.setdefault("thumb_different", True)          # thumbnail = a different picture than the backdrop
     cfg.setdefault("cache_seconds", 900)         # 0 = always revalidate (no-cache)
     cfg.setdefault("min_backdrop_width", 1280)
     cfg.setdefault("tvdb_api_key", "")
@@ -916,10 +921,149 @@ def bd_fetch(it, force=False):
                 pass
         ne = dict(base, file=fname, bytes=len(data), width=w, height=h,
                   source=best["source"], src_id=best["src_id"], lang=best["lang"])
+        for k_ in ("th", "th_try"):
+            if e and e.get(k_):
+                ne[k_] = e[k_]
         _bd_store(key, ne)
         log.info("backdrop: %s -> %dx%d from %s (%.1f MB)", it.get("title"), w, h,
                  best["source"], len(data) / 1e6)
         return ne
+
+
+# ---- thumbnails: small, and a different picture from the backdrop
+try:
+    from PIL import Image
+    HAVE_PIL = True
+except Exception:                                      # Pillow not installed: thumbnails are disabled
+    HAVE_PIL = False
+
+def thumbs_ok():
+    return CFG["thumbs_enabled"] and HAVE_PIL
+
+def _th_file(key):
+    return key.replace(":", "_") + "__th.jpg"
+
+def _dhash(data):
+    """64-bit perceptual hash: the same picture from two sources hashes (almost) the same."""
+    im = Image.open(io.BytesIO(data))
+    if im.format == "JPEG":
+        im.draft("L", (64, 64))                        # decode big JPEGs fast
+    px = list(im.convert("L").resize((9, 8), Image.Resampling.LANCZOS).getdata())
+    bits = 0
+    for r in range(8):
+        for c in range(8):
+            bits = (bits << 1) | (px[r * 9 + c] > px[r * 9 + c + 1])
+    return bits
+
+def _hamming(a, b):
+    return bin(a ^ b).count("1")
+
+def _shrink(data):
+    """-> (jpeg bytes, w, h) at THUMB_WIDTH."""
+    im = Image.open(io.BytesIO(data))
+    w = CFG["thumb_width"]
+    if im.format == "JPEG":
+        im.draft("RGB", (w, w))
+    im = im.convert("RGB")
+    if im.width > w:
+        im = im.resize((w, max(1, round(im.height * w / im.width))), Image.Resampling.LANCZOS)
+    out = io.BytesIO()
+    im.save(out, "JPEG", quality=int(CFG["thumb_quality"]), optimize=True, progressive=True)
+    return out.getvalue(), im.width, im.height
+
+def _th_url(c):
+    u, w = c["url"], CFG["thumb_width"]
+    if "image.tmdb.org/t/p/original/" in u:            # TMDB can send a smaller file directly
+        sz = "w780" if w <= 780 else "w1280" if w <= 1280 else "original"
+        u = u.replace("/t/p/original/", f"/t/p/{sz}/")
+    return u
+
+def th_needed(e):
+    if not thumbs_ok() or not e or not e.get("file"):
+        return False
+    th = e.get("th")
+    if th and (BD_DIR / th["file"]).exists():
+        if th.get("pin") or th.get("bd_src") == e.get("src_id"):
+            return False
+    return time.time() - e.get("th_try", 0) > 86400
+
+def th_build(it, src_id=None, pin=False):
+    """Create the thumbnail for a title. Automatic: the best candidate that is a different
+    picture from the backdrop in use. With src_id: that exact candidate (a hand pick)."""
+    if not thumbs_ok():
+        raise ValueError("thumbnails are disabled (THUMBS_ENABLED or Pillow missing)")
+    key = ikey(it)
+    e = BD_INDEX.get(key)
+    if not e or not e.get("file") or not (BD_DIR / e["file"]).exists():
+        raise ValueError("no backdrop for this title yet")
+    if not src_id:                                     # automatic attempts are throttled after a failure
+        with BD_FETCH_LOCK:
+            cur = dict(BD_INDEX.get(key) or {})
+            cur["th_try"] = time.time()
+            _bd_store(key, cur)
+    bd_data = (BD_DIR / e["file"]).read_bytes()
+    chosen, data, same = None, None, False
+    if src_id:
+        chosen = next((x for x in bd_cands(it)["cands"] if x["src_id"] == src_id), None)
+        if chosen is None:
+            chosen = next((x for x in bd_cands(it, refresh=True)["cands"] if x["src_id"] == src_id), None)
+        if chosen is None:
+            raise KeyError("that image is no longer offered by its source")
+        if not chosen["eligible"]:
+            raise ValueError("only 16:9 images can be used")
+        data = http_get(_th_url(chosen))
+    elif CFG["thumb_different"]:
+        ref = _dhash(bd_data)
+        pool = [c for c in bd_gather(it)[0] if c["src_id"] != e.get("src_id")]
+        for _ in range(5):
+            c = bd_choose(pool)
+            if not c:
+                break
+            pool.remove(c)
+            try:
+                d = http_get(_th_url(c))
+                if _hamming(_dhash(d), ref) > 8:       # a genuinely different picture
+                    chosen, data = c, d
+                    break
+            except Transient:
+                continue
+            except Exception as ex:
+                log.debug("thumb candidate rejected: %s", ex)
+    if data is None:                                   # nothing different available: shrink the backdrop itself
+        data, same = bd_data, True
+    jpg, w, h = _shrink(data)
+    fname = _th_file(key)
+    tmp = BD_DIR / (fname + ".tmp")
+    tmp.write_bytes(jpg)
+    os.replace(tmp, BD_DIR / fname)
+    with BD_FETCH_LOCK:
+        cur = dict(BD_INDEX.get(key) or e)
+        cur["th_try"] = 0                              # success: th_try only throttles retries after failures
+        cur["th"] = {"file": fname, "bytes": len(jpg), "width": w, "height": h, "same": same,
+                     "source": (chosen or {}).get("source") or e.get("source"),
+                     "src_id": (chosen or {}).get("src_id") or e.get("src_id"),
+                     "bd_src": e.get("src_id"), "checked": time.time(), **({"pin": True} if pin else {})}
+        _bd_store(key, cur)
+    log.info("thumbnail: %s -> %dx%d, %.0f KB (%s)", it.get("title"), w, h, len(jpg) / 1024,
+             "same picture as backdrop" if same else "from " + str(cur["th"]["source"]))
+    return cur
+
+def _th_bg(it):
+    try:
+        th_build(it)
+    except Exception as ex:
+        log.warning("thumbnail %s: %s", it.get("title"), ex)
+
+def th_unpin(it):
+    key = ikey(it)
+    with BD_FETCH_LOCK:
+        e = dict(BD_INDEX.get(key) or {})
+        if e.get("th"):
+            e["th"] = {k: v for k, v in e["th"].items() if k != "pin"}
+            e["th"]["bd_src"] = None                   # force a fresh automatic choice
+            e["th_try"] = 0
+            _bd_store(key, e)
+    return th_build(it)
 
 # ---- backdrop browser: compare every candidate and pin a manual choice
 CAND_CACHE = {}
@@ -936,7 +1080,11 @@ def bd_row(it, e, lists=None):
     return {"key": ikey(it), "type": it["type"], "title": it.get("title"), "year": it.get("year"),
             "lists": lists if lists is not None else [], "width": e.get("width") if e.get("file") else None,
             "height": e.get("height"), "source": e.get("source"), "bytes": e.get("bytes"),
-            "pinned": bool(e.get("pin")), "ver": hashlib.sha1(str(e.get("src_id")).encode()).hexdigest()[:8]}
+            "pinned": bool(e.get("pin")), "ver": hashlib.sha1(str(e.get("src_id")).encode()).hexdigest()[:8],
+            "th": ({"width": e["th"].get("width"), "height": e["th"].get("height"), "source": e["th"].get("source"),
+                    "same": bool(e["th"].get("same")), "pinned": bool(e["th"].get("pin")),
+                    "ver": hashlib.sha1(f'{e["th"].get("src_id")}{e["th"].get("checked")}'.encode()).hexdigest()[:8]}
+                   if e.get("th") else None)}
 
 def bd_titles():
     members, items = {}, {}
@@ -974,8 +1122,11 @@ def bd_candidates_view(it, refresh=False):
     rows = [{k: c.get(k) for k in fields} for c in r["cands"]]
     rows.sort(key=lambda c: (c["eligible"], _tier(c["width"] or 0), (c["width"] or 0) * (c["height"] or 0),
                              c.get("bytes") or 0), reverse=True)
+    th = e.get("th") or {}
     return {"title": it.get("title"), "current": e.get("src_id"), "pinned": bool(e.get("pin")),
-            "auto": r["auto"], "errors": r["errors"], "candidates": rows}
+            "auto": r["auto"], "errors": r["errors"], "candidates": rows,
+            "thumbs": thumbs_ok(), "thumb_current": th.get("src_id"), "thumb_pinned": bool(th.get("pin")),
+            "thumb_same": bool(th.get("same"))}
 
 def bd_pick(it, src_id):
     """Download one chosen candidate, make it the served backdrop, and pin it (no automatic replacement)."""
@@ -1103,6 +1254,161 @@ def cover_items(k):
     out.sort(key=lambda x: (x["title"] or "").lower())
     return out
 
+
+# ---- maintenance (all driven from /browse)
+class Busy(Exception):
+    pass
+
+MAINT = {"busy": None}
+MAINT_LOCK = threading.Lock()
+BD_WORKER_ON = False
+
+def bd_kick():
+    """Run a backdrop pass soon (the worker if there is one, otherwise a one-off thread)."""
+    if BD_WORKER_ON:
+        BD_WAKE.set()
+    else:
+        threading.Thread(target=lambda: bd_pass(), daemon=True).start()
+
+def art_purge():
+    keep = {st.get("file") for st in STATE["lists"].values() if st.get("file")}
+    n = b = 0
+    for f in ART.iterdir():
+        if f.is_file() and f.name not in keep:
+            try:
+                b += f.stat().st_size
+                f.unlink()
+                n += 1
+            except OSError:
+                pass
+    with LOCK:
+        STATE["noart"] = []                              # give titles without art another chance
+        save_state()
+    log.info("art cache purged: %d files, %.1f MB", n, b / 1048576)
+    return n, b
+
+def bd_purge():
+    """Delete every backdrop/thumbnail except titles you picked by hand, then refetch everything."""
+    n = 0
+    with BD_FETCH_LOCK:
+        for k in list(BD_INDEX):
+            e = BD_INDEX[k]
+            if e.get("pin") or (e.get("th") or {}).get("pin"):
+                continue
+            for f in (e.get("file"), (e.get("th") or {}).get("file")):
+                if f:
+                    try:
+                        (BD_DIR / f).unlink()
+                    except OSError:
+                        pass
+            del BD_INDEX[k]
+            n += 1
+        for f in BD_DIR.iterdir():                       # leftovers not in the index
+            if f.suffix == ".tmp":
+                f.unlink()
+        BD_ALIAS.clear()
+        with BD_INDEX_LOCK:
+            tmp = BD_INDEX_FILE.with_suffix(".tmp")
+            with open(tmp, "w") as fh:
+                json.dump(BD_INDEX, fh)
+            os.replace(tmp, BD_INDEX_FILE)
+            for k, e in BD_INDEX.items():
+                _bd_alias_add(k, e)
+    CAND_CACHE.clear()
+    log.info("backdrops purged: %d titles (hand picks kept)", n)
+    return n
+
+def th_reset_all():
+    n = 0
+    with BD_FETCH_LOCK:
+        for k, e in list(BD_INDEX.items()):
+            th = e.get("th")
+            if th and not th.get("pin"):
+                try:
+                    (BD_DIR / th["file"]).unlink()
+                except OSError:
+                    pass
+                e = dict(e)
+                e.pop("th", None)
+                e["th_try"] = 0
+                _bd_store(k, e)
+                n += 1
+    return n
+
+def maint_stats():
+    files = [f for f in ART.iterdir() if f.is_file()]
+    keep = {st.get("file") for st in STATE["lists"].values() if st.get("file")}
+    ths = [e["th"] for e in BD_INDEX.values() if e.get("th")]
+    return {"art": {"files": len(files), "mb": round(sum(f.stat().st_size for f in files) / 1048576, 1),
+                    "current_covers": len(keep), "limit_mb": CFG["cache_max_mb"] or None},
+            "backdrops": bd_status(),
+            "thumbs": {"count": len(ths), "mb": round(sum(t.get("bytes", 0) for t in ths) / 1048576, 1),
+                       "same_as_backdrop": sum(1 for t in ths if t.get("same")),
+                       "enabled": thumbs_ok(), "pillow": HAVE_PIL},
+            "lists": len(list_defs()), "busy": MAINT["busy"]}
+
+def _bg(name, fn):
+    if not MAINT_LOCK.acquire(blocking=False):
+        raise Busy(f"'{MAINT['busy']}' is still running - try again when it has finished")
+    MAINT["busy"] = name
+
+    def run():
+        try:
+            fn()
+        except Exception as ex:
+            log.error("maintenance %s failed: %s", name, ex)
+        finally:
+            MAINT["busy"] = None
+            MAINT_LOCK.release()
+    threading.Thread(target=run, daemon=True).start()
+
+def maint_run(action, opts=None):
+    opts = opts or {}
+    if action == "purge_art":
+        n, b = art_purge()
+        return f"Removed {n} cached cover images ({b / 1048576:.1f} MB). Current covers were kept."
+    if action == "rotate_all":
+        def go():
+            if opts.get("purge"):
+                art_purge()
+            for k in list_defs():
+                if STATE["lists"].get(k, {}).get("pin") and not opts.get("include_kept"):
+                    continue
+                try:
+                    rotate(k, force=True)
+                except Exception as ex:
+                    log.error("[%s] rotate failed: %s", k, ex)
+        _bg("new covers", go)
+        return "Picking new covers for every list now. This takes a minute or two; refresh the Covers tab."
+    if action == "sync_lists":
+        def go():
+            for k in list_defs():
+                try:
+                    sync_list(k)
+                except Exception as ex:
+                    log.error("[%s] sync failed: %s", k, ex)
+        _bg("list sync", go)
+        return "Re-reading every list from MDBList."
+    if action == "recheck_backdrops":
+        if not CFG["backdrops_enabled"]:
+            raise ValueError("backdrops are disabled (BACKDROPS_ENABLED)")
+        bd_mark_stale()
+        bd_kick()
+        return "Re-checking every title for a better backdrop (hand picks are kept)."
+    if action == "purge_backdrops":
+        if not CFG["backdrops_enabled"]:
+            raise ValueError("backdrops are disabled (BACKDROPS_ENABLED)")
+        n = bd_purge()
+        bd_kick()
+        return f"Deleted {n} backdrops and thumbnails (hand picks kept). Downloading everything again now."
+    if action == "rebuild_thumbs":
+        if not thumbs_ok():
+            raise ValueError("thumbnails are disabled (THUMBS_ENABLED or Pillow missing)")
+        n = th_reset_all()
+        bd_kick()
+        return f"Rebuilding {n} thumbnails (hand-picked ones are kept)."
+    raise ValueError("unknown action")
+
 BROWSE_HTML = r'''<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1157,12 +1463,26 @@ a{color:var(--accent)}
 .items{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px}
 .items .tile .meta{padding:6px 8px}
 .hide{display:none!important}
+.tile .inset{position:absolute;right:8px;bottom:8px;width:34%;aspect-ratio:16/9;border:2px solid #b48cf5;border-radius:6px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,.6);background:#0a0b0e}
+.tile .inset img{width:100%;height:100%;object-fit:cover}
+.tile .inset span{position:absolute;left:0;top:0;background:#b48cf5;color:#13091f;font-size:9px;font-weight:700;padding:0 4px;border-bottom-right-radius:4px}
+.b.th{color:#13091f;background:#b48cf5;border-color:#b48cf5}
+.c.thcur{border-color:#b48cf5}.c.current.thcur{border-color:var(--ok);box-shadow:0 0 0 2px #b48cf5 inset}
+button.th2{border-color:#b48cf5;color:#d5bcff}
+#mwrap{padding:16px;max-width:980px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;margin-bottom:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.card h3{margin:0 0 6px;font-size:13px;color:var(--dim);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+.card .big{font-size:22px;font-weight:600}.card .sub{color:var(--dim);font-size:12px;margin-top:2px}
+.act{display:flex;gap:14px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px;flex-wrap:wrap}
+.act .txt{flex:1;min-width:240px}.act b{display:block}.act small{color:var(--dim)}
+.act.danger{border-color:#5a2f2f}button.danger{border-color:var(--bad);color:var(--bad)}
 </style>
 </head>
 <body>
 <div id="login">
   <h2 style="margin-top:0">Cover Rotator</h2>
-  <p>Enter your <code>ADMIN_TOKEN</code> to browse backdrops and choose covers. It stays in this browser tab only.</p>
+  <p>Enter your <code>ADMIN_TOKEN</code> to manage backdrops, thumbnails and covers. It stays in this browser tab only.</p>
   <input id="tok" type="password" placeholder="ADMIN_TOKEN" autocomplete="off">
   <div id="loginerr" class="err"></div>
   <button class="primary" id="go">Open</button>
@@ -1170,7 +1490,7 @@ a{color:var(--accent)}
 
 <header id="bar" style="display:none">
   <h1>Cover Rotator</h1>
-  <div class="tabs"><button id="tabB" class="on">Backdrops</button><button id="tabC">Covers</button></div>
+  <div class="tabs"><button id="tabB" class="on">Backdrops</button><button id="tabC">Covers</button><button id="tabM">Maintenance</button></div>
   <span id="bfilters" style="display:contents">
   <input id="q" type="search" placeholder="Search title" size="18">
   <select id="ftype"><option value="">Movies and shows</option><option value="movie">Movies</option><option value="show">Shows</option></select>
@@ -1185,6 +1505,7 @@ a{color:var(--accent)}
 <div id="grid"></div>
 <div id="pager"></div>
 <div id="lgrid" class="hide"></div>
+<div id="mwrap" class="hide"></div>
 
 <div id="overlay"><div id="modal"></div></div>
 <div id="toast"></div>
@@ -1245,13 +1566,53 @@ async function load() {
 
 function setTab(t) {
   S.tab = t;
-  $("#tabB").className = t === "b" ? "on" : ""; $("#tabC").className = t === "c" ? "on" : "";
+  $("#tabB").className = t === "b" ? "on" : ""; $("#tabC").className = t === "c" ? "on" : ""; $("#tabM").className = t === "m" ? "on" : "";
   $("#bfilters").classList.toggle("hide", t !== "b");
   $("#grid").classList.toggle("hide", t !== "b"); $("#pager").classList.toggle("hide", t !== "b");
-  $("#lgrid").classList.toggle("hide", t !== "c");
-  if (t === "b") render(); else renderLists();
+  $("#lgrid").classList.toggle("hide", t !== "c"); $("#mwrap").classList.toggle("hide", t !== "m");
+  if (t === "b") render(); else if (t === "c") renderLists(); else renderMaint();
 }
-$("#tabB").onclick = () => setTab("b"); $("#tabC").onclick = () => setTab("c");
+$("#tabB").onclick = () => setTab("b"); $("#tabC").onclick = () => setTab("c"); $("#tabM").onclick = () => setTab("m");
+
+async function renderMaint() {
+  $("#count").textContent = "";
+  $("#mwrap").innerHTML = '<p style="color:var(--dim)">Loading...</p>';
+  let st;
+  try { st = await api("/api/stats"); } catch (e) { $("#mwrap").innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+  const bd = st.backdrops, a = st.art, th = st.thumbs;
+  const lim = v => v ? ` of ${v} MB limit` : " (no limit)";
+  $("#mwrap").innerHTML = `
+    <div class="cards">
+      <div class="card"><h3>Cover cache</h3><div class="big">${a.mb} MB</div><div class="sub">${a.files} files, ${a.current_covers} in use${lim(a.limit_mb)}</div></div>
+      <div class="card"><h3>Backdrops</h3><div class="big">${bd.with_backdrop} / ${bd.titles_in_lists}</div><div class="sub">${bd.disk_mb} MB${lim(bd.limit_mb)}${bd.over_limit ? " &middot; <span class='err'>limit reached</span>" : ""}<br>${bd.pending} waiting, ${bd.no_art_found} with no art found</div></div>
+      <div class="card"><h3>Thumbnails</h3><div class="big">${th.enabled ? th.count : "off"}</div><div class="sub">${th.enabled ? th.mb + " MB &middot; " + th.same_as_backdrop + " reuse the backdrop (no other picture exists)" : (th.pillow ? "disabled (THUMBS_ENABLED)" : "Pillow is not installed")}</div></div>
+    </div>
+    ${st.busy ? `<p class="notice">Running: ${esc(st.busy)}...</p>` : ""}
+    <div class="act"><div class="txt"><b>Get new covers for every list</b><small>Picks a new random title for each list right now. Lists you chose to keep are skipped unless you tick the box.</small>
+      <div style="margin-top:6px;display:flex;gap:14px;flex-wrap:wrap"><label class="chk"><input type="checkbox" id="m_purge"> Purge the cover cache first (re-download the images)</label><label class="chk"><input type="checkbox" id="m_kept"> Include kept covers</label></div></div>
+      <button class="primary" data-act="rotate_all">Get new covers</button></div>
+    <div class="act"><div class="txt"><b>Purge cover cache</b><small>Deletes cached cover images that no list is currently showing. Nothing visible changes; images are downloaded again when needed.</small></div>
+      <button data-act="purge_art">Purge cache</button></div>
+    <div class="act"><div class="txt"><b>Re-read lists from MDBList</b><small>Fetches every list again so new additions and removals show up.</small></div>
+      <button data-act="sync_lists">Re-read lists</button></div>
+    <div class="act"><div class="txt"><b>Re-check all backdrops</b><small>Looks again for a better image for every title. Only downloads when something better turns up. Your hand picks are kept.</small></div>
+      <button data-act="recheck_backdrops" ${S.bdOn ? "" : "disabled"}>Re-check</button></div>
+    <div class="act"><div class="txt"><b>Rebuild thumbnails</b><small>Chooses and downloads every thumbnail again. Hand-picked thumbnails are kept.</small></div>
+      <button data-act="rebuild_thumbs" ${S.bdOn && th.enabled ? "" : "disabled"}>Rebuild</button></div>
+    <div class="act danger"><div class="txt"><b>Purge and re-download all backdrops</b><small>Deletes every backdrop and thumbnail, then downloads everything from scratch (this can take a while and uses a lot of bandwidth). Titles where you picked an image by hand are kept.</small></div>
+      <button class="danger" data-act="purge_backdrops" ${S.bdOn ? "" : "disabled"}>Purge and re-download</button></div>`;
+  document.querySelectorAll("[data-act]").forEach(b => b.onclick = async () => {
+    const act = b.dataset.act;
+    if (act === "purge_backdrops" && !confirm("Delete ALL backdrops and thumbnails (except hand picks) and download them again?")) return;
+    if (act === "rotate_all" && $("#m_purge").checked && !confirm("Purge the cover cache and download new images for every list?")) return;
+    b.disabled = true;
+    try {
+      const r = await api("/api/maint", {action: act, purge: act === "rotate_all" && $("#m_purge").checked, include_kept: act === "rotate_all" && $("#m_kept").checked});
+      toast(r.message);
+      setTimeout(async () => { try { const l = await api("/api/lists"); S.lists = l.lists; } catch (e) {} if (S.tab === "m") renderMaint(); }, 1500);
+    } catch (e) { toast(e.message, true); b.disabled = false; }
+  });
+}
 
 function ago(ts) {
   if (!ts) return "-"; const m = Math.round((Date.now() / 1000 - ts) / 60);
@@ -1328,7 +1689,8 @@ function badge(t) {
   const tr = tier(t.width), res = t.width ? `${t.width}x${t.height}` : "";
   return `<span class="b k${tr === "4k" ? "4" : tr === "1440" ? "14" : tr === "1080" ? "10" : tr}">${tierLabel[tr]}</span>` +
     (t.source ? `<span class="b">${esc(srcLabel[t.source] || t.source)}</span>` : "") +
-    (res ? `<span class="b">${res}</span>` : "") + (t.pinned ? '<span class="b pin">pinned</span>' : "");
+    (res ? `<span class="b">${res}</span>` : "") + (t.pinned ? '<span class="b pin">pinned</span>' : "") +
+    (t.th && t.th.pinned ? '<span class="b th">thumb pinned</span>' : "");
 }
 
 function render() {
@@ -1338,7 +1700,7 @@ function render() {
   $("#count").textContent = `${list.length} of ${S.all.length} titles`;
   $("#grid").innerHTML = slice.map(t => `
     <div class="tile" data-key="${esc(t.key)}">
-      <div class="img">${t.width ? `<img loading="lazy" src="/bdimg/${esc(t.key.replace(":", "_"))}?v=${esc(t.ver)}" alt="">` : '<div class="none">No backdrop</div>'}</div>
+      <div class="img">${t.width ? `<img loading="lazy" src="/bdimg/${esc(t.key.replace(":", "_"))}?v=${esc(t.ver)}" alt="">` : '<div class="none">No backdrop</div>'}${t.th ? `<div class="inset" title="Thumbnail (${t.th.same ? "same picture as the backdrop" : "a different picture"})"><img loading="lazy" src="/bdimg/${esc(t.key.replace(":", "_"))}?th=1&v=${esc(t.th.ver)}" alt=""><span>thumb</span></div>` : ""}</div>
       <div class="meta"><div class="t">${esc(t.title)}</div>
         <div class="s">${t.type === "movie" ? "Movie" : "Show"}${t.year ? " &middot; " + esc(t.year) : ""} &middot; ${esc(t.lists.slice(0, 2).join(", "))}${t.lists.length > 2 ? " +" + (t.lists.length - 2) : ""}</div>
         <div class="badges">${badge(t)}</div></div></div>`).join("");
@@ -1364,16 +1726,17 @@ async function openCompare(key, refresh, listKey) {
 }
 
 function card(c, d) {
-  const cm = !!S.mode, cur = !cm && c.src_id === d.current, auto = c.src_id === d.auto;
+  const cm = !!S.mode, cur = !cm && c.src_id === d.current, auto = c.src_id === d.auto, tcur = !cm && d.thumbs && c.src_id === d.thumb_current;
   const dims = c.width ? `${c.assumed ? "~" : ""}${c.width}x${c.height}` : "unknown size";
-  return `<div class="c ${cur ? "current" : ""} ${c.eligible ? "" : "dim"}">
+  return `<div class="c ${cur ? "current" : ""} ${tcur ? "thcur" : ""} ${c.eligible ? "" : "dim"}">
     <div class="ph"><img loading="lazy" src="${esc(c.thumb || c.url)}" data-full="${esc(c.url)}" onerror="this.onerror=null;this.src=this.dataset.full" alt=""></div>
     <div class="body"><div class="row">
-      ${cur ? '<span class="b cur">in use</span>' : ""}${auto ? '<span class="b auto">auto pick</span>' : ""}
+      ${cur ? '<span class="b cur">backdrop in use</span>' : ""}${tcur ? '<span class="b th">thumbnail in use</span>' : ""}${auto ? '<span class="b auto">auto pick</span>' : ""}
       <span class="b">${esc(srcLabel[c.source] || c.source)}</span><span class="b k${tier(c.width) === "4k" ? "4" : tier(c.width) === "1440" ? "14" : tier(c.width) === "1080" ? "10" : "low"}">${esc(dims)}</span>
       <span class="b">${c.textless ? "textless" : "lang: " + esc(c.lang)}</span>${c.bytes ? `<span class="b">${mb(c.bytes)}</span>` : ""}
     </div><div class="actions">
-      <button class="primary" data-pick="${esc(c.src_id)}" ${cur || !c.eligible ? "disabled" : ""}>${cur ? "In use" : c.eligible ? (cm ? "Use as cover" : "Use this image") : "Not 16:9"}</button>
+      <button class="primary" data-pick="${esc(c.src_id)}" ${cur || !c.eligible ? "disabled" : ""}>${cur ? "In use" : c.eligible ? (cm ? "Use as cover" : "Use as backdrop") : "Not 16:9"}</button>
+      ${!cm && d.thumbs ? `<button class="th2" data-th="${esc(c.src_id)}" ${tcur || !c.eligible ? "disabled" : ""}>${tcur ? "Thumbnail" : "Use as thumbnail"}</button>` : ""}
       <a href="${esc(c.url)}" target="_blank" rel="noopener">full size</a></div></div></div>`;
 }
 
@@ -1381,10 +1744,11 @@ function renderCompare() {
   const d = S.cur, ok = d.candidates.filter(c => c.eligible), bad = d.candidates.filter(c => !c.eligible);
   $("#modal").innerHTML = `
     <div class="top"><div><h2>${esc(d.title)}</h2>
-      <div style="color:var(--dim)">${S.mode ? `Choosing the cover for <b>${esc(S.mode)}</b>${d.cover_current ? " &middot; this title is the current cover" : ""} &middot; ` : ""}${ok.length} usable candidates${bad.length ? `, ${bad.length} not 16:9` : ""}${S.mode ? "" : d.pinned ? " &middot; manually pinned" : " &middot; chosen automatically"}</div></div>
+      <div style="color:var(--dim)">${S.mode ? `Choosing the cover for <b>${esc(S.mode)}</b>${d.cover_current ? " &middot; this title is the current cover" : ""} &middot; ` : ""}${ok.length} usable candidates${bad.length ? `, ${bad.length} not 16:9` : ""}${S.mode ? "" : d.pinned ? " &middot; backdrop pinned" : " &middot; backdrop chosen automatically"}${!S.mode && d.thumbs ? ` &middot; thumbnail ${d.thumb_pinned ? "pinned" : "automatic"}${d.thumb_same ? " (same picture as backdrop)" : ""}` : ""}</div></div>
       <span style="flex:1"></span>
       ${S.mode ? '<label class="chk"><input type="checkbox" id="keepc"> Keep this cover (stop rotating)</label><button id="back">Back to list</button>' : ""}
-      ${!S.mode && d.pinned ? '<button id="unpin">Revert to automatic</button>' : ""}
+      ${!S.mode && d.thumb_pinned ? '<button id="unth" class="th2">Thumbnail: automatic</button>' : ""}
+      ${!S.mode && d.pinned ? '<button id="unpin">Backdrop: automatic</button>' : ""}
       <button id="rescan">Refresh candidates</button><button id="close">Close</button></div>
     ${d.errors.length ? `<p class="err">Some sources failed: ${esc(d.errors.join("; "))}</p>` : ""}
     <div class="cands">${ok.map(c => card(c, d)).join("") || '<p style="color:var(--dim)">No usable 16:9 backdrops found for this title.</p>'}</div>
@@ -1397,6 +1761,16 @@ function renderCompare() {
     try { const row = await api("/api/unpin", {key: d.key}); updateRow(row); toast("Reverted to automatic choice"); openCompare(d.key); }
     catch (e) { toast(e.message, true); $("#unpin").disabled = false; }
   };
+  if ($("#unth")) $("#unth").onclick = async () => {
+    $("#unth").disabled = true;
+    try { const row = await api("/api/thumb_unpin", {key: d.key}); updateRow(row); toast("Thumbnail back to automatic"); openCompare(d.key); }
+    catch (e) { toast(e.message, true); $("#unth").disabled = false; }
+  };
+  document.querySelectorAll("[data-th]").forEach(b => b.onclick = async () => {
+    b.disabled = true; b.textContent = "Working...";
+    try { const row = await api("/api/thumb", {key: d.key, src_id: b.dataset.th}); updateRow(row); toast("Thumbnail set"); openCompare(d.key); }
+    catch (e) { toast(e.message, true); b.disabled = false; b.textContent = "Use as thumbnail"; }
+  });
   document.querySelectorAll("[data-pick]").forEach(b => b.onclick = async () => {
     b.disabled = true; b.textContent = "Downloading...";
     try {
@@ -1407,7 +1781,7 @@ function renderCompare() {
       } else {
         const row = await api("/api/pick", {key: d.key, src_id: b.dataset.pick}); updateRow(row); toast("Backdrop swapped"); openCompare(d.key);
       }
-    } catch (e) { toast(e.message, true); b.disabled = false; b.textContent = S.mode ? "Use as cover" : "Use this image"; }
+    } catch (e) { toast(e.message, true); b.disabled = false; b.textContent = S.mode ? "Use as cover" : "Use as backdrop"; }
   });
 }
 
@@ -1573,6 +1947,8 @@ def bd_status():
             "res_1440p": sum(1 for e in ok if 2500 <= e["width"] < 3800),
             "res_1080p": sum(1 for e in ok if 1900 <= e["width"] < 2500),
             "res_below_1080p": sum(1 for e in ok if e["width"] < 1900),
+            "with_thumbnail": sum(1 for i in items if (BD_INDEX.get(ikey(i)) or {}).get("th")),
+            "thumbnails_enabled": thumbs_ok(),
             "disk_mb": round(size / 1e6, 1), "limit_mb": CFG["backdrop_max_mb"] or None,
             "over_limit": bd_over_limit()}
 
@@ -1595,6 +1971,19 @@ def bd_pass():
         time.sleep(0.3)
     if todo:
         log.info("backdrops: pass complete")
+    if thumbs_ok():
+        ths = [i for i in items if th_needed(BD_INDEX.get(ikey(i)))]
+        if ths:
+            log.info("thumbnails: %d to build", len(ths))
+        for n, it in enumerate(ths):
+            if n % 5 == 0 and bd_over_limit():
+                log.warning("thumbnails: BACKDROP_MAX_MB reached - stopping")
+                break
+            try:
+                th_build(it)
+            except Exception as ex:
+                log.warning("thumbnail %s: %s", it.get("title"), ex)
+            time.sleep(0.3)
     return len(items)
 
 def bd_worker():
@@ -1661,13 +2050,24 @@ class H(BaseHTTPRequestHandler):
             return self._json(403, {"error": "Wrong token"})
         q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
         name = parts[1] if len(parts) > 1 else ""
-        if name in ("titles", "pick", "unpin") and not CFG["backdrops_enabled"]:
+        if name in ("titles", "pick", "unpin", "thumb", "thumb_unpin") and not CFG["backdrops_enabled"]:
             return self._json(404, {"error": "backdrops are disabled (BACKDROPS_ENABLED)"})
         try:
             body = {}
             if method == "POST":
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+            if method == "GET" and name == "stats":
+                return self._json(200, maint_stats())
+            if method == "POST" and name == "maint":
+                return self._json(200, {"message": maint_run(str(body.get("action", "")), body)})
+            if method == "POST" and name in ("thumb", "thumb_unpin"):
+                it = bd_item_by_key(str(body.get("key", "")))
+                if not it:
+                    return self._json(404, {"error": "unknown title"})
+                e = th_build(it, str(body.get("src_id", "")), pin=True) if name == "thumb" else th_unpin(it)
+                lists = [lk for lk in list_defs() if any(ikey(x) == ikey(it) for x in load_items(lk))]
+                return self._json(200, bd_row(it, e, lists))
             if method == "GET" and name == "lists":
                 return self._json(200, {"lists": [cover_row(k) for k in list_defs()],
                                         "rotate_hours": CFG["rotate_hours"],
@@ -1710,8 +2110,12 @@ class H(BaseHTTPRequestHandler):
                 if not it:
                     return self._json(404, {"error": "unknown title"})
                 e = bd_pick(it, str(body.get("src_id", ""))) if name == "pick" else bd_unpin(it)
+                if th_needed(e):
+                    threading.Thread(target=_th_bg, args=(it,), daemon=True).start()
                 lists = [lk for lk in list_defs() if any(ikey(x) == ikey(it) for x in load_items(lk))]
                 return self._json(200, bd_row(it, e, lists))
+        except Busy as ex:
+            return self._json(409, {"error": str(ex)})
         except (KeyError, ValueError) as ex:
             return self._json(400, {"error": str(ex).strip("'\"")})
         except Transient as ex:
@@ -1728,18 +2132,27 @@ class H(BaseHTTPRequestHandler):
             return self._api("POST", url, parts)
         self._send(404, b"not found")
 
-    def _backdrop(self, url, parts, head):
+    def _backdrop(self, url, parts, head, thumb=False):
         q = parse_backdrop_request(parts[1:], urllib.parse.parse_qs(url.query))
         e = bd_resolve(q)
         if e == "ambiguous":
             return self._send(404, b"ambiguous numeric id - add ?type=movie or ?type=series", head=head)
         f = BD_DIR / e["file"] if e and e.get("file") else None
+        th = (e or {}).get("th") if thumb else None
+        fallback = False
+        if th and (BD_DIR / th["file"]).exists():
+            f = BD_DIR / th["file"]
+        elif thumb:
+            fallback = True                              # thumbnail not built yet: serve the backdrop meanwhile
         if not f or not f.exists():
             return self._send(404, b"no backdrop", head=head)
-        etag = '"' + hashlib.sha1((e["file"] + str(e.get("src_id"))).encode()).hexdigest()[:16] + '"'
-        secs = CFG["backdrop_cache_seconds"]
+        etag = '"' + hashlib.sha1((f.name + str(e.get("src_id")) + str((th or {}).get("src_id")) +
+                                   str((th or {}).get("checked"))).encode()).hexdigest()[:16] + '"'
+        secs = 300 if fallback else CFG["backdrop_cache_seconds"]
         hdr = {"ETag": etag, "Cache-Control": f"public, max-age={secs}" if secs > 0 else "no-cache",
                "X-Backdrop-Size": f"{e.get('width')}x{e.get('height')}", "X-Backdrop-Source": str(e.get("source"))}
+        if thumb:
+            hdr["X-Thumb-Fallback"] = "1" if fallback else "0"
         if self.headers.get("If-None-Match") == etag:
             return self._send(304, b"", extra=hdr, head=head)
         ctype = {".png": "image/png", ".webp": "image/webp"}.get(f.suffix, "image/jpeg")
@@ -1757,6 +2170,11 @@ class H(BaseHTTPRequestHandler):
                 return self._send(404, b"backdrops disabled", head=head)
             return self._backdrop(url, parts, head)
 
+        if parts[:1] == ["thumb"]:
+            if not CFG["backdrops_enabled"]:
+                return self._send(404, b"backdrops disabled", head=head)
+            return self._backdrop(url, parts, head, thumb=True)
+
         if parts[:1] == ["browse"]:
             return self._send(200, BROWSE_HTML.encode(), "text/html; charset=utf-8", head=head,
                               extra={"Cache-Control": "no-store"})
@@ -1766,10 +2184,11 @@ class H(BaseHTTPRequestHandler):
 
         if parts[:1] == ["bdimg"] and len(parts) == 2 and CFG["backdrops_enabled"]:
             e = BD_INDEX.get(parts[1].rsplit(".", 1)[0].replace("_", ":", 1))
-            f = BD_DIR / e["file"] if e and e.get("file") else None
+            th = (e or {}).get("th") if "th" in urllib.parse.parse_qs(url.query) else None
+            f = BD_DIR / (th["file"] if th else e["file"]) if e and e.get("file") else None
             if not f or not f.exists():
                 return self._send(404, b"no backdrop", head=head)
-            etag = '"' + hashlib.sha1((e["file"] + str(e.get("src_id"))).encode()).hexdigest()[:16] + '"'
+            etag = '"' + hashlib.sha1((f.name + str(e.get("src_id")) + str((th or {}).get("checked"))).encode()).hexdigest()[:16] + '"'
             hdr = {"ETag": etag, "Cache-Control": "no-cache"}
             if self.headers.get("If-None-Match") == etag:
                 return self._send(304, b"", extra=hdr, head=head)
@@ -1826,13 +2245,8 @@ class H(BaseHTTPRequestHandler):
                    for k in list_defs()}
             return self._send(200, json.dumps(out, indent=1).encode(), "application/json", head=head)
 
-        if not parts:
-            rows = "".join(
-                f'<div style="margin:12px"><b>{k}</b> &mdash; {STATE["lists"].get(k, {}).get("title", "(pending)")}<br>'
-                f'<code>{cover_url(k)}</code><br><img src="/cover/{k}.jpg" width="400"></div>'
-                for k in list_defs())
-            return self._send(200, f"<html><body style='font-family:sans-serif'>{rows}</body></html>".encode(),
-                              "text/html", head=head)
+        if not parts:                                    # everything is managed from /browse
+            return self._send(302, b"", extra={"Location": "/browse"}, head=head)
         self._send(404, b"not found", head=head)
 
 # --------------------------------------------------------------------------- CLI
@@ -1842,9 +2256,13 @@ def main():
     keys = [only] if only else list(list_defs())
 
     if cmd == "serve":
+        global BD_WORKER_ON
         threading.Thread(target=worker, daemon=True).start()
         if CFG["backdrops_enabled"] and CFG["backdrop_prefetch"]:
+            BD_WORKER_ON = True
             threading.Thread(target=bd_worker, daemon=True).start()
+        if CFG["thumbs_enabled"] and not HAVE_PIL:
+            log.warning("Pillow is not installed - thumbnails are disabled")
         srv = ThreadingHTTPServer(("0.0.0.0", CFG["port"]), H)
         log.info("listening on :%s", CFG["port"])
         srv.serve_forever()

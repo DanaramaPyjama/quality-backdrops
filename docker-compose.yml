@@ -32,6 +32,10 @@ services:
       BACKDROP_REFRESH_DAYS: 30              # re-check each title for better art this often (0 = never)
       BACKDROP_CHECK_HOURS: 6                # how often the backdrop worker wakes up to look for work
       BACKDROP_MAX_MB: 0                     # stop fetching new backdrops above this size (MB). 0 = unlimited
+      THUMBS_ENABLED: "true"                 # also make small /thumb/<id> images (a different picture than the backdrop)
+      # THUMB_WIDTH: 780                      # thumbnail width in pixels
+      # THUMB_QUALITY: 85                     # thumbnail JPEG quality
+      # THUMB_DIFFERENT: "true"               # false = thumbnail is just the backdrop made smaller
       # BACKDROP_FANART: "true"             # use fanart.tv when FANART_API_KEY is set
       # BACKDROP_TVDB_MOVIES: "true"         # movies: also compare TVDB artwork (found via IMDb id)
       # BACKDROP_PREFER_TEXTLESS: "true"     # textless art always beats art with a title on it

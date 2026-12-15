@@ -8,6 +8,8 @@ RUN useradd --uid 1000 --create-home app \
  && mkdir -p /data /config \
  && chown app:app /data
 
+RUN pip install --no-cache-dir pillow
+
 WORKDIR /app
 COPY covers.py .
 
