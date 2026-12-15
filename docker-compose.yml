@@ -11,6 +11,8 @@ services:
       TMDB_API_KEY: your-tmdb-key            # v3 key or v4 read token
       TVDB_API_KEY: your-tvdb-key            # optional; shows/anime and extra backdrops use it
       # TVDB_PIN: ""                         # only for subscriber-type TVDB keys
+      FANART_API_KEY: your-fanart-key        # optional; adds fanart.tv backdrops to the comparison
+      # FANART_CLIENT_KEY: ""                # optional personal fanart.tv key
 
       # --- Public address and admin ----------------------------------------
       BASE_URL: https://covers.example.com   # only used to display links
@@ -27,6 +29,7 @@ services:
       BACKDROPS_ENABLED: "true"              # fetch the best backdrop for every title in your lists
       BACKDROP_ON_DEMAND: "false"            # also fetch titles that aren't in your lists when asked
       BACKDROP_REFRESH_DAYS: 30              # re-check for better art this often (0 = never)
+      # BACKDROP_FANART: "true"             # use fanart.tv when FANART_API_KEY is set
       # BACKDROP_TVDB_MOVIES: "true"         # movies: also compare TVDB artwork (found via IMDb id)
       # BACKDROP_PREFER_TEXTLESS: "true"     # textless art always beats art with a title on it
       # BACKDROP_CACHE_SECONDS: 86400

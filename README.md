@@ -7,12 +7,13 @@ Each list gets **one permanent URL**. The image behind it switches to a random i
 list every 48 hours (configurable). Use the URLs as collection cover images in Plex, Jellyfin,
 Emby, Kometa, dashboards and so on.
 
-- **Movies** use TMDB backdrops (and TVDB artwork where available)
-- **TV shows and anime series** use TVDB backgrounds (falling back to TMDB)
+- **Movies** use TMDB backdrops, with TVDB and fanart.tv artwork compared where available
+- **TV shows and anime series** use TVDB backgrounds, compared with TMDB and fanart.tv
 - Prefers textless art, cycles through every item before repeating, never repeats back to back
 - Covers are only downloaded when an item is picked, so API usage is tiny
 - Optional **best-quality backdrop** service: the highest-resolution, least-compressed textless image
   for every title in your lists, ready to use as a metadata override
+- A **browser page** to see every backdrop, compare every candidate from every source, and swap in a different one
 - Single Python file, standard library only. Multi-arch image (amd64 and arm64)
 
 ## Quick start
@@ -78,6 +79,8 @@ Environment variables override the file.
 | `TMDB_API_KEY` | required | v3 key or v4 read token |
 | `TVDB_API_KEY` | empty | Without it, shows use TMDB and TVDB backdrops are skipped |
 | `TVDB_PIN` | empty | Only for subscriber-type TVDB keys |
+| `FANART_API_KEY` | empty | [fanart.tv](https://fanart.tv/get-an-api-key/) project key. Adds fanart.tv images to the backdrop comparison |
+| `FANART_CLIENT_KEY` | empty | Optional personal fanart.tv key (newer uploads appear sooner) |
 | `LISTS` | required | `key=username/slug`, one per line |
 | `BASE_URL` | `http://localhost:8099` | Public address, used only to display links |
 | `ROTATE_HOURS` | 48 | How often each cover changes |
@@ -90,6 +93,7 @@ Environment variables override the file.
 | `BACKDROPS_ENABLED` | false | Turns on the best-quality backdrop service (see below) |
 | `BACKDROP_ON_DEMAND` | false | Also fetch titles that aren't in your lists when they are requested |
 | `BACKDROP_REFRESH_DAYS` | 30 | How often to re-check for better art. `0` means never |
+| `BACKDROP_FANART` | true | Use fanart.tv when `FANART_API_KEY` is set |
 | `BACKDROP_TVDB_MOVIES` | true | Movies: also compare TVDB artwork (found through the IMDb id) |
 | `BACKDROP_PREFER_TEXTLESS` | true | Textless art always beats art with a title on it |
 | `BACKDROP_CACHE_SECONDS` | 86400 | Cache lifetime sent with backdrops |
@@ -108,7 +112,8 @@ State and downloaded art live in the `/data` volume.
 | `/rotate/<key>?token=<ADMIN_TOKEN>` | Force a re-roll now |
 | `/backdrop/...` | Best-quality backdrop for a title (see below) |
 | `/backdrops/status` | JSON: backdrop progress, resolution breakdown, disk use |
-| `/backdrops/run?token=<ADMIN_TOKEN>` | Start a backdrop pass now. Add `&force=1` to re-check every title |
+| `/backdrops/run?token=<ADMIN_TOKEN>` | Start a backdrop pass now. Add `&force=1` to re-check every title (manual picks are kept) |
+| `/browse` | Backdrop browser page (needs `ADMIN_TOKEN` to load data) |
 
 ## Forcing a refresh
 
@@ -139,7 +144,8 @@ reverse-proxy access logs. You may want to restrict `/rotate` to your LAN.
 ## Best-quality backdrops
 
 Many metadata addons limit the quality of background art. With `BACKDROPS_ENABLED: "true"`, the app
-walks every title in your lists, gathers all the landscape backdrops from TMDB and TVDB, keeps the
+walks every title in your lists, gathers all the landscape backdrops from TMDB, TVDB and (with a key)
+fanart.tv, keeps the
 best one for each title, and serves it at a stable URL you can use as an override.
 
 **How the best image is chosen**
@@ -148,7 +154,9 @@ best one for each title, and serves it at a stable URL you can use as an overrid
 3. **At the same resolution, the largest file wins.** A bigger file at identical pixels means less compression.
 4. Community rating is the final tie-break. The source doesn't matter.
 
-Only 16:9-ish images are considered, so posters and banners are ignored. Titles are re-checked every
+Only 16:9-ish images are considered, so posters and banners are ignored. fanart.tv doesn't report pixel
+sizes, so its backgrounds are assumed to be 1920x1080 (shown as `~1920x1080`) until downloaded, when the
+real size is read from the file. Titles are re-checked every
 `BACKDROP_REFRESH_DAYS`, and an image is only downloaded again if a better one turns up.
 
 **URL patterns**
@@ -174,6 +182,24 @@ falls back to its own art. Each response includes `X-Backdrop-Size` and `X-Backd
 
 **Progress and disk use:** `/backdrops/status`. Expect roughly 1 to 1.5 MB per 4K title, so around 1 GB
 for 800 titles.
+
+### Browsing and swapping backdrops
+
+Open `https://covers.example.com/browse` and enter your `ADMIN_TOKEN` (it's kept in that browser tab
+only, and the page itself contains no data until you sign in).
+
+- **Every backdrop** in your lists as a grid, with resolution and source badges. Filter by title, movie or
+  show, resolution, source, list, or manually pinned only. Tiles load the full-size image, so pages are
+  24 titles at a time.
+- **Click a tile** to compare every candidate found across TMDB, TVDB and fanart.tv: resolution, source,
+  textless or language, file size, which one is **in use** and which the automatic rules would pick.
+- **Use this image** downloads that candidate, serves it from the same `/backdrop/...` URL straight
+  away, and **pins** it. Pinned titles are never replaced by automatic passes or forced re-checks.
+- **Revert to automatic** removes the pin and re-runs the normal selection.
+- Images that aren't 16:9 are listed but can't be selected.
+
+The browser fetches the candidate previews directly from the TMDB, TVDB and fanart.tv image servers.
+Changes need `ADMIN_TOKEN`; without it the page shows a message and nothing can be changed.
 
 ## Updating
 
@@ -246,7 +272,7 @@ If AIOMetadata is an addon in AIOStreams, you may also want to stop AIOStreams c
   in the app. The server is serving the new one.
 - Anime **movies** use TMDB for covers (MDBList gives no TVDB id for movies).
 - Needs outbound access to `api.mdblist.com`, `api.themoviedb.org`, `image.tmdb.org`,
-  `api4.thetvdb.com` and `artworks.thetvdb.com`.
+  `api4.thetvdb.com`, `artworks.thetvdb.com`, and for fanart.tv `webservice.fanart.tv` and `assets.fanart.tv`.
 - The data volume is written as UID 1000. For a bind mount, `chown 1000:1000` the folder.
 
 ## Publishing your own fork
@@ -258,5 +284,5 @@ must be lowercase.
 
 ## Credits
 
-Data from MDBList, TMDB and TVDB. This product uses the TMDB API but is not endorsed or certified
+Data from MDBList, TMDB, TVDB and fanart.tv. This product uses the TMDB API but is not endorsed or certified
 by TMDB.

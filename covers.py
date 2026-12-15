@@ -17,7 +17,8 @@ Commands:
   covers.py probe              show the raw shape of MDBList's Next Up / Upcoming feeds
   covers.py backdrops          one best-quality backdrop pass (prefer POST /backdrops/run while serving)
 """
-import json, os, random, re, sys, time, threading, logging, hashlib
+import json, os, random, re, sys, time, threading, logging, hashlib, hmac
+from concurrent.futures import ThreadPoolExecutor
 import urllib.request, urllib.parse, urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -40,7 +41,8 @@ ENV_MAP = {
     "BACKDROP_ON_DEMAND": "backdrop_on_demand", "BACKDROP_REFRESH_DAYS": "backdrop_refresh_days",
     "BACKDROP_CACHE_SECONDS": "backdrop_cache_seconds", "BACKDROP_BEST_OF_BOTH": "backdrop_best_of_both",
     "BACKDROP_PREFER_TEXTLESS": "backdrop_prefer_textless",
-    "BACKDROP_TVDB_MOVIES": "backdrop_tvdb_movies",
+    "BACKDROP_TVDB_MOVIES": "backdrop_tvdb_movies", "FANART_API_KEY": "fanart_api_key",
+    "FANART_CLIENT_KEY": "fanart_client_key", "BACKDROP_FANART": "backdrop_fanart",
 }
 
 def _num(v):
@@ -64,7 +66,7 @@ def load_config():
         if k in cfg:
             cfg[k] = _num(cfg[k])
     for k in ("fallback_to_tmdb", "backdrops_enabled", "backdrop_prefetch", "backdrop_on_demand",
-              "backdrop_best_of_both", "backdrop_prefer_textless", "backdrop_tvdb_movies"):
+              "backdrop_best_of_both", "backdrop_prefer_textless", "backdrop_tvdb_movies", "backdrop_fanart"):
         if isinstance(cfg.get(k), str):
             cfg[k] = cfg[k].strip().lower() not in ("0", "false", "no", "off", "")
     # LISTS env: "key=username/slug" entries separated by newlines or commas
@@ -91,6 +93,9 @@ def load_config():
     cfg.setdefault("backdrop_on_demand", False)      # also fetch titles NOT in your lists when asked
     cfg.setdefault("backdrop_refresh_days", 30)      # re-check for better art (0 = never)
     cfg.setdefault("backdrop_cache_seconds", 86400)
+    cfg.setdefault("fanart_api_key", "")             # fanart.tv project key (optional extra source)
+    cfg.setdefault("fanart_client_key", "")          # fanart.tv personal key (optional, faster updates)
+    cfg.setdefault("backdrop_fanart", True)
     cfg.setdefault("backdrop_tvdb_movies", True)     # movies: also look for TVDB artwork (via IMDb id)
     cfg.setdefault("backdrop_best_of_both", True)    # shows: compare TVDB and TMDB, keep the best
     cfg.setdefault("backdrop_prefer_textless", True) # textless 1080p+ beats 4K with a title burned in
@@ -629,6 +634,7 @@ def tmdb_candidates(it):
         out.append({"source": "tmdb", "url": "https://image.tmdb.org/t/p/original" + b["file_path"],
                     "width": b.get("width") or 0, "height": b.get("height") or 0,
                     "lang": b.get("iso_639_1"), "score": b.get("vote_average") or 0,
+                    "thumb": "https://image.tmdb.org/t/p/w780" + b["file_path"],
                     "src_id": "tmdb:" + b["file_path"]})
     return out, tmdb
 
@@ -653,7 +659,7 @@ def tvdb_candidates(it):
             continue
         url = a["image"] if a["image"].startswith("http") else "https://artworks.thetvdb.com" + a["image"]
         out.append({"source": "tvdb", "url": url, "width": a.get("width") or 0, "height": a.get("height") or 0,
-                    "lang": a.get("language"), "score": a.get("score") or 0,
+                    "lang": a.get("language"), "score": a.get("score") or 0, "thumb": a.get("thumbnail"),
                     "src_id": "tvdb:" + str(a.get("id") or a["image"])})
     return out, tvdb
 
@@ -679,7 +685,7 @@ def tvdb_movie_candidates(it):
             continue
         url = a["image"] if a["image"].startswith("http") else "https://artworks.thetvdb.com" + a["image"]
         out.append({"source": "tvdb", "url": url, "width": a.get("width") or 0, "height": a.get("height") or 0,
-                    "lang": a.get("language"), "score": a.get("score") or 0,
+                    "lang": a.get("language"), "score": a.get("score") or 0, "thumb": a.get("thumbnail"),
                     "src_id": "tvdb:" + str(a.get("id") or a["image"])})
     return out, mid
 
@@ -692,21 +698,103 @@ def head_size(url):
     except Exception:
         return 0
 
-def bd_gather(it):
-    """Candidates from every source. Source order doesn't matter: the best image wins."""
+def fanart_candidates(it, ids):
+    """fanart.tv backgrounds (and 16:9 thumbs). The API gives no pixel sizes: backgrounds are 1920x1080
+    by fanart.tv's rules, so those dimensions are marked 'assumed' and corrected after download."""
+    key = CFG["fanart_api_key"]
+    if not key:
+        return [], None
+    if it["type"] == "movie":
+        ident = it.get("tmdb") or ids.get("tmdb") or it.get("imdb")
+        path, kinds = f"/movies/{ident}", ("moviebackground", "moviethumb")
+    else:
+        ident = it.get("tvdb") or ids.get("tvdb") or resolve_tvdb(it)
+        path, kinds = f"/tv/{ident}", ("showbackground", "tvthumb")
+    if not ident:
+        return [], None
+    qs = {"api_key": key}
+    if CFG["fanart_client_key"]:
+        qs["client_key"] = CFG["fanart_client_key"]
+    try:
+        data = json.loads(http_get(f"https://webservice.fanart.tv/v3{path}?{urllib.parse.urlencode(qs)}"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return [], ident
+        raise Transient(f"fanart.tv: HTTP {e.code}")
+    except Exception as e:
+        raise Transient(f"fanart.tv: {e}")
+    out = []
+    for kind in kinds:
+        for a in data.get(kind) or []:
+            u = a.get("url")
+            if not u:
+                continue
+            w, h = (1920, 1080) if kind.endswith("background") else (1000, 562)
+            lang = a.get("lang")
+            likes = _to_int(a.get("likes")) or 0
+            out.append({"source": "fanart", "url": u, "thumb": u.replace("/fanart/", "/preview/", 1),
+                        "width": w, "height": h, "assumed": True,
+                        "lang": None if lang in (None, "", "00") else lang, "score": min(likes, 100) / 10,
+                        "src_id": "fanart:" + str(a.get("id") or u)})
+    return out, ident
+
+def img_dims(data):
+    """(width, height) read from a JPEG or PNG header, or None. No image libraries needed."""
+    try:
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+        if data[:3] == b"\xff\xd8\xff":
+            i = 2
+            while i + 9 < len(data):
+                if data[i] != 0xFF:
+                    i += 1
+                    continue
+                m = data[i + 1]
+                if m == 0xFF:
+                    i += 1
+                    continue
+                if m in (0xD8, 0x01) or 0xD0 <= m <= 0xD7:
+                    i += 2
+                    continue
+                if m == 0xD9:
+                    break
+                if 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+                    w, h = int.from_bytes(data[i + 7:i + 9], "big"), int.from_bytes(data[i + 5:i + 7], "big")
+                    return (w, h) if w and h else None
+                i += 2 + int.from_bytes(data[i + 2:i + 4], "big")
+    except Exception:
+        pass
+    return None
+
+def bd_gather(it, errors=None):
+    """Candidates from every source. Source order doesn't matter: the best image wins.
+    With `errors` (a list) a failing source is recorded instead of aborting the whole lookup."""
     cands, ids = [], {}
+
+    def run(fn, label):
+        try:
+            return fn()
+        except Transient as ex:
+            if errors is None:
+                raise
+            errors.append(f"{label}: {ex}")
+            return [], None
+
     if it["type"] == "show":
-        c, ids["tvdb"] = tvdb_candidates(it)
+        c, ids["tvdb"] = run(lambda: tvdb_candidates(it), "TVDB")
         cands += c
         if not cands or CFG["backdrop_best_of_both"]:
-            c, ids["tmdb"] = tmdb_candidates(it)
+            c, ids["tmdb"] = run(lambda: tmdb_candidates(it), "TMDB")
             cands += c
     else:
-        c, ids["tmdb"] = tmdb_candidates(it)
+        c, ids["tmdb"] = run(lambda: tmdb_candidates(it), "TMDB")
         cands += c
         if CFG["backdrop_tvdb_movies"]:
-            c, tid = tvdb_movie_candidates(it)
+            c, _ = run(lambda: tvdb_movie_candidates(it), "TVDB")
             cands += c
+    if CFG["fanart_api_key"] and CFG["backdrop_fanart"]:
+        c, _ = run(lambda: fanart_candidates(it, ids), "fanart.tv")
+        cands += c
     return cands, "any", ids
 
 def _tier(w):
@@ -727,7 +815,8 @@ def bd_choose(cands, primary=None):
            (_tier(ok[0]["width"]), ok[0]["width"] * ok[0]["height"])]
     if len(top) > 1:                                   # same resolution: prefer the least-compressed file
         for c in top[:8]:
-            c["bytes"] = head_size(c["url"])
+            if "bytes" not in c:
+                c["bytes"] = head_size(c["url"])
         top.sort(key=lambda c: (c.get("bytes", 0), c["score"]), reverse=True)
     return top[0]
 
@@ -737,6 +826,10 @@ def bd_fetch(it, force=False):
     with BD_FETCH_LOCK:
         e = BD_INDEX.get(key)
         if e and not force and _bd_fresh(e):
+            return e
+        if e and e.get("pin") and e.get("file") and (BD_DIR / e["file"]).exists():
+            e["checked"] = time.time()                 # manually pinned: never replaced automatically
+            _bd_store(key, e)
             return e
         cands, primary, ids = bd_gather(it)
         best = bd_choose(cands, primary)
@@ -761,6 +854,7 @@ def bd_fetch(it, force=False):
         ext = _sniff_ext(data)
         if not ext:
             raise Transient("downloaded file is not a usable image")
+        w, h = img_dims(data) or (best["width"], best["height"])
         fname = key.replace(":", "_") + ext
         tmp = BD_DIR / (fname + ".tmp")
         tmp.write_bytes(data)
@@ -770,12 +864,338 @@ def bd_fetch(it, force=False):
                 (BD_DIR / e["file"]).unlink()
             except OSError:
                 pass
-        ne = dict(base, file=fname, bytes=len(data), width=best["width"], height=best["height"],
+        ne = dict(base, file=fname, bytes=len(data), width=w, height=h,
                   source=best["source"], src_id=best["src_id"], lang=best["lang"])
         _bd_store(key, ne)
-        log.info("backdrop: %s -> %dx%d from %s (%.1f MB)", it.get("title"), best["width"],
-                 best["height"], best["source"], len(data) / 1e6)
+        log.info("backdrop: %s -> %dx%d from %s (%.1f MB)", it.get("title"), w, h,
+                 best["source"], len(data) / 1e6)
         return ne
+
+# ---- backdrop browser: compare every candidate and pin a manual choice
+CAND_CACHE = {}
+CAND_TTL = 600
+
+def bd_item_by_key(k):
+    for it in bd_catalogue():
+        if ikey(it) == k:
+            return it
+    return None
+
+def bd_row(it, e, lists=None):
+    e = e or {}
+    return {"key": ikey(it), "type": it["type"], "title": it.get("title"), "year": it.get("year"),
+            "lists": lists if lists is not None else [], "width": e.get("width") if e.get("file") else None,
+            "height": e.get("height"), "source": e.get("source"), "bytes": e.get("bytes"),
+            "pinned": bool(e.get("pin")), "ver": hashlib.sha1(str(e.get("src_id")).encode()).hexdigest()[:8]}
+
+def bd_titles():
+    members, items = {}, {}
+    for lk in list_defs():
+        for it in load_items(lk):
+            k = ikey(it)
+            items.setdefault(k, it)
+            members.setdefault(k, []).append(lk)
+    return {"titles": [bd_row(it, BD_INDEX.get(k), members[k]) for k, it in items.items()], "status": bd_status()}
+
+def bd_cands(it, refresh=False):
+    key = ikey(it)
+    hit = CAND_CACHE.get(key)
+    if hit and not refresh and time.time() - hit[0] < CAND_TTL:
+        return hit[1]
+    errors = []
+    cands, _, _ids = bd_gather(it, errors)
+    for c in cands:
+        c["eligible"] = bool(c["width"] and c["height"] and 1.6 <= c["width"] / c["height"] <= 1.9)
+        c["textless"] = not c["lang"]
+    top = sorted((c for c in cands if c["eligible"]), key=lambda c: c["width"] * c["height"], reverse=True)[:16]
+    with ThreadPoolExecutor(max_workers=8) as pool:    # file sizes: bigger at equal resolution = less compressed
+        for c, n in zip(top, pool.map(lambda c: head_size(c["url"]), top)):
+            c["bytes"] = n
+    best = bd_choose(cands)
+    res = {"cands": cands, "auto": best["src_id"] if best else None, "errors": errors}
+    CAND_CACHE[key] = (time.time(), res)
+    return res
+
+def bd_candidates_view(it, refresh=False):
+    r = bd_cands(it, refresh)
+    e = BD_INDEX.get(ikey(it)) or {}
+    fields = ("src_id", "source", "url", "thumb", "width", "height", "assumed", "lang", "textless",
+              "score", "bytes", "eligible")
+    rows = [{k: c.get(k) for k in fields} for c in r["cands"]]
+    rows.sort(key=lambda c: (c["eligible"], _tier(c["width"] or 0), (c["width"] or 0) * (c["height"] or 0),
+                             c.get("bytes") or 0), reverse=True)
+    return {"title": it.get("title"), "current": e.get("src_id"), "pinned": bool(e.get("pin")),
+            "auto": r["auto"], "errors": r["errors"], "candidates": rows}
+
+def bd_pick(it, src_id):
+    """Download one chosen candidate, make it the served backdrop, and pin it (no automatic replacement)."""
+    key = ikey(it)
+    c = next((x for x in bd_cands(it)["cands"] if x["src_id"] == src_id), None)
+    if c is None:
+        c = next((x for x in bd_cands(it, refresh=True)["cands"] if x["src_id"] == src_id), None)
+    if c is None:
+        raise KeyError("that image is no longer offered by its source")
+    if not c["eligible"]:
+        raise ValueError("only 16:9 images can be used")
+    try:
+        data = http_get(c["url"])
+    except Exception as ex:
+        raise Transient(f"download failed: {ex}")
+    ext = _sniff_ext(data)
+    if not ext:
+        raise Transient("downloaded file is not a usable image")
+    w, h = img_dims(data) or (c["width"], c["height"])
+    with BD_FETCH_LOCK:
+        e = dict(BD_INDEX.get(key) or {})
+        fname = key.replace(":", "_") + ext
+        tmp = BD_DIR / (fname + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, BD_DIR / fname)
+        if e.get("file") and e["file"] != fname:
+            try:
+                (BD_DIR / e["file"]).unlink()
+            except OSError:
+                pass
+        e.update(type=it["type"], title=it.get("title"), checked=time.time(), file=fname, bytes=len(data),
+                 width=w, height=h, source=c["source"], src_id=c["src_id"], lang=c["lang"], pin=c["src_id"],
+                 tmdb=e.get("tmdb") or it.get("tmdb"), tvdb=e.get("tvdb") or it.get("tvdb"),
+                 imdb=e.get("imdb") or it.get("imdb"))
+        _bd_store(key, e)
+    log.info("backdrop: %s pinned by hand -> %dx%d from %s", it.get("title"), w, h, c["source"])
+    return e
+
+def bd_unpin(it):
+    key = ikey(it)
+    with BD_FETCH_LOCK:
+        e = BD_INDEX.get(key)
+        if e and e.get("pin"):
+            e = dict(e)
+            e.pop("pin", None)
+            _bd_store(key, e)
+    CAND_CACHE.pop(key, None)
+    return bd_fetch(it, force=True)
+
+BROWSE_HTML = r'''<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cover Rotator - Backdrops</title>
+<style>
+:root{--bg:#101216;--panel:#181b21;--line:#2a2f38;--text:#e8eaee;--dim:#8d95a3;--accent:#6ea8fe;--ok:#3ecf8e;--warn:#f5b84b;--bad:#ef6b6b}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{position:sticky;top:0;z-index:5;background:var(--panel);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+header h1{font-size:16px;margin:0 8px 0 0}
+input,select,button{background:#0e1014;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 9px;font:inherit}
+button{cursor:pointer}button:hover:not(:disabled){border-color:var(--accent)}button:disabled{opacity:.45;cursor:default}
+button.primary{background:var(--accent);color:#08111f;border-color:var(--accent);font-weight:600}
+label.chk{display:flex;gap:5px;align-items:center;color:var(--dim)}
+#count{color:var(--dim);margin-left:auto}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px;padding:16px}
+.tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden;cursor:pointer}
+.tile:hover{border-color:var(--accent)}
+.tile .img{aspect-ratio:16/9;background:#0a0b0e;position:relative}
+.tile img{width:100%;height:100%;object-fit:cover;display:block}
+.tile .none{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--dim)}
+.tile .meta{padding:8px 10px}
+.tile .t{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tile .s{color:var(--dim);font-size:12px;margin-top:2px}
+.badges{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
+.b{font-size:11px;padding:1px 6px;border-radius:999px;border:1px solid var(--line);color:var(--dim);white-space:nowrap}
+.b.k4{color:var(--ok);border-color:var(--ok)}.b.k14{color:var(--accent);border-color:var(--accent)}
+.b.k10{color:var(--warn);border-color:var(--warn)}.b.klow,.b.knone{color:var(--bad);border-color:var(--bad)}
+.b.pin{color:#08111f;background:var(--warn);border-color:var(--warn)}
+.b.cur{color:#08111f;background:var(--ok);border-color:var(--ok)}.b.auto{color:#08111f;background:var(--accent);border-color:var(--accent)}
+#pager{display:flex;gap:10px;justify-content:center;align-items:center;padding:0 16px 24px;color:var(--dim)}
+#overlay{position:fixed;inset:0;background:rgba(0,0,0,.72);display:none;z-index:20;overflow:auto}
+#modal{background:var(--bg);border:1px solid var(--line);border-radius:12px;max-width:1200px;margin:24px auto;padding:16px}
+#modal h2{margin:0 0 4px;font-size:18px}
+.top{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.cands{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
+.c{background:var(--panel);border:2px solid var(--line);border-radius:10px;overflow:hidden}
+.c.current{border-color:var(--ok)}.c.dim{opacity:.55}
+.c .ph{aspect-ratio:16/9;background:#0a0b0e}.c img{width:100%;height:100%;object-fit:cover;display:block}
+.c .body{padding:8px 10px}.c .row{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px}
+.c .actions{display:flex;gap:8px;align-items:center}
+a{color:var(--accent)}
+#login{max-width:420px;margin:12vh auto;background:var(--panel);border:1px solid var(--line);padding:20px;border-radius:12px;display:none}
+#login p{color:var(--dim)}#login input{width:100%;margin:8px 0}
+#toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line);padding:9px 14px;border-radius:8px;display:none;z-index:40}
+.err{color:var(--bad)}
+</style>
+</head>
+<body>
+<div id="login">
+  <h2 style="margin-top:0">Backdrop browser</h2>
+  <p>Enter your <code>ADMIN_TOKEN</code> to browse and change backdrops. It stays in this browser tab only.</p>
+  <input id="tok" type="password" placeholder="ADMIN_TOKEN" autocomplete="off">
+  <div id="loginerr" class="err"></div>
+  <button class="primary" id="go">Open</button>
+</div>
+
+<header id="bar" style="display:none">
+  <h1>Backdrops</h1>
+  <input id="q" type="search" placeholder="Search title" size="18">
+  <select id="ftype"><option value="">Movies and shows</option><option value="movie">Movies</option><option value="show">Shows</option></select>
+  <select id="fres"><option value="">Any resolution</option><option value="4k">4K</option><option value="1440">1440p</option><option value="1080">1080p</option><option value="low">Below 1080p</option><option value="none">No backdrop</option></select>
+  <select id="fsrc"><option value="">Any source</option><option value="tmdb">TMDB</option><option value="tvdb">TVDB</option><option value="fanart">fanart.tv</option></select>
+  <select id="flist"><option value="">All lists</option></select>
+  <label class="chk"><input type="checkbox" id="fpin"> Pinned only</label>
+  <span id="count"></span>
+</header>
+
+<div id="grid"></div>
+<div id="pager"></div>
+
+<div id="overlay"><div id="modal"></div></div>
+<div id="toast"></div>
+
+<script>
+const S = {token: sessionStorage.getItem("cr_token") || "", all: [], page: 0, per: 24, cur: null};
+const $ = s => document.querySelector(s);
+const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const tier = w => !w ? "none" : w >= 3800 ? "4k" : w >= 2500 ? "1440" : w >= 1900 ? "1080" : "low";
+const tierLabel = {"4k": "4K", "1440": "1440p", "1080": "1080p", "low": "Below 1080p", "none": "No backdrop"};
+const srcLabel = {tmdb: "TMDB", tvdb: "TVDB", fanart: "fanart.tv"};
+const mb = n => n ? (n / 1048576).toFixed(2) + " MB" : "";
+
+(function () {
+  const p = new URLSearchParams(location.search);
+  if (p.get("token")) { S.token = p.get("token"); sessionStorage.setItem("cr_token", S.token); history.replaceState(null, "", location.pathname); }
+})();
+
+function toast(msg, bad) {
+  const t = $("#toast"); t.textContent = msg; t.className = bad ? "err" : ""; t.style.display = "block";
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.style.display = "none", 3500);
+}
+
+async function api(path, body) {
+  const r = await fetch(path, {
+    method: body ? "POST" : "GET",
+    headers: Object.assign({"X-Admin-Token": S.token}, body ? {"Content-Type": "application/json"} : {}),
+    body: body ? JSON.stringify(body) : undefined
+  });
+  const j = await r.json().catch(() => ({error: "Bad response from server"}));
+  if (r.status === 403) { showLogin(j.error); throw new Error(j.error); }
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+function showLogin(msg) {
+  $("#login").style.display = "block"; $("#bar").style.display = "none";
+  $("#grid").innerHTML = ""; $("#pager").innerHTML = "";
+  $("#loginerr").textContent = msg || "";
+}
+$("#go").onclick = () => { S.token = $("#tok").value.trim(); sessionStorage.setItem("cr_token", S.token); $("#login").style.display = "none"; load(); };
+$("#tok").onkeydown = e => { if (e.key === "Enter") $("#go").click(); };
+
+async function load() {
+  try {
+    const d = await api("/api/titles");
+    S.all = d.titles; $("#bar").style.display = "flex"; $("#login").style.display = "none";
+    const lists = [...new Set(S.all.flatMap(t => t.lists))].sort();
+    $("#flist").innerHTML = '<option value="">All lists</option>' + lists.map(l => `<option>${esc(l)}</option>`).join("");
+    render();
+  } catch (e) { if ($("#login").style.display !== "block") showLogin(e.message); }
+}
+
+function filtered() {
+  const q = $("#q").value.trim().toLowerCase(), ty = $("#ftype").value, rs = $("#fres").value,
+        sr = $("#fsrc").value, li = $("#flist").value, pin = $("#fpin").checked;
+  return S.all.filter(t => (!q || (t.title || "").toLowerCase().includes(q)) && (!ty || t.type === ty) &&
+    (!rs || tier(t.width) === rs) && (!sr || t.source === sr) && (!li || t.lists.includes(li)) && (!pin || t.pinned))
+    .sort((a, b) => (a.title || "").localeCompare(b.title || ""));
+}
+
+function badge(t) {
+  const tr = tier(t.width), res = t.width ? `${t.width}x${t.height}` : "";
+  return `<span class="b k${tr === "4k" ? "4" : tr === "1440" ? "14" : tr === "1080" ? "10" : tr}">${tierLabel[tr]}</span>` +
+    (t.source ? `<span class="b">${esc(srcLabel[t.source] || t.source)}</span>` : "") +
+    (res ? `<span class="b">${res}</span>` : "") + (t.pinned ? '<span class="b pin">pinned</span>' : "");
+}
+
+function render() {
+  const list = filtered(), pages = Math.max(1, Math.ceil(list.length / S.per));
+  if (S.page >= pages) S.page = pages - 1;
+  const slice = list.slice(S.page * S.per, S.page * S.per + S.per);
+  $("#count").textContent = `${list.length} of ${S.all.length} titles`;
+  $("#grid").innerHTML = slice.map(t => `
+    <div class="tile" data-key="${esc(t.key)}">
+      <div class="img">${t.width ? `<img loading="lazy" src="/bdimg/${esc(t.key.replace(":", "_"))}?v=${esc(t.ver)}" alt="">` : '<div class="none">No backdrop</div>'}</div>
+      <div class="meta"><div class="t">${esc(t.title)}</div>
+        <div class="s">${t.type === "movie" ? "Movie" : "Show"}${t.year ? " &middot; " + esc(t.year) : ""} &middot; ${esc(t.lists.slice(0, 2).join(", "))}${t.lists.length > 2 ? " +" + (t.lists.length - 2) : ""}</div>
+        <div class="badges">${badge(t)}</div></div></div>`).join("");
+  $("#pager").innerHTML = `<button id="pp" ${S.page ? "" : "disabled"}>Prev</button><span>Page ${S.page + 1} of ${pages}</span><button id="pn" ${S.page + 1 < pages ? "" : "disabled"}>Next</button>`;
+  $("#pp").onclick = () => { S.page--; render(); scrollTo(0, 0); };
+  $("#pn").onclick = () => { S.page++; render(); scrollTo(0, 0); };
+}
+["q", "ftype", "fres", "fsrc", "flist", "fpin"].forEach(id => $("#" + id).addEventListener("input", () => { S.page = 0; render(); }));
+$("#grid").onclick = e => { const t = e.target.closest(".tile"); if (t) openCompare(t.dataset.key); };
+
+function closeModal() { $("#overlay").style.display = "none"; $("#modal").innerHTML = ""; S.cur = null; }
+$("#overlay").onclick = e => { if (e.target.id === "overlay") closeModal(); };
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeModal(); });
+
+async function openCompare(key, refresh) {
+  $("#overlay").style.display = "block";
+  $("#modal").innerHTML = '<p style="color:var(--dim)">Loading every candidate from TMDB, TVDB and fanart.tv...</p>';
+  try {
+    S.cur = await api("/api/candidates?key=" + encodeURIComponent(key) + (refresh ? "&refresh=1" : ""));
+    S.cur.key = key; renderCompare();
+  } catch (e) { $("#modal").innerHTML = `<p class="err">${esc(e.message)}</p><button onclick="closeModal()">Close</button>`; }
+}
+
+function card(c, d) {
+  const cur = c.src_id === d.current, auto = c.src_id === d.auto;
+  const dims = c.width ? `${c.assumed ? "~" : ""}${c.width}x${c.height}` : "unknown size";
+  return `<div class="c ${cur ? "current" : ""} ${c.eligible ? "" : "dim"}">
+    <div class="ph"><img loading="lazy" src="${esc(c.thumb || c.url)}" data-full="${esc(c.url)}" onerror="this.onerror=null;this.src=this.dataset.full" alt=""></div>
+    <div class="body"><div class="row">
+      ${cur ? '<span class="b cur">in use</span>' : ""}${auto ? '<span class="b auto">auto pick</span>' : ""}
+      <span class="b">${esc(srcLabel[c.source] || c.source)}</span><span class="b k${tier(c.width) === "4k" ? "4" : tier(c.width) === "1440" ? "14" : tier(c.width) === "1080" ? "10" : "low"}">${esc(dims)}</span>
+      <span class="b">${c.textless ? "textless" : "lang: " + esc(c.lang)}</span>${c.bytes ? `<span class="b">${mb(c.bytes)}</span>` : ""}
+    </div><div class="actions">
+      <button class="primary" data-pick="${esc(c.src_id)}" ${cur || !c.eligible ? "disabled" : ""}>${cur ? "In use" : c.eligible ? "Use this image" : "Not 16:9"}</button>
+      <a href="${esc(c.url)}" target="_blank" rel="noopener">full size</a></div></div></div>`;
+}
+
+function renderCompare() {
+  const d = S.cur, ok = d.candidates.filter(c => c.eligible), bad = d.candidates.filter(c => !c.eligible);
+  $("#modal").innerHTML = `
+    <div class="top"><div><h2>${esc(d.title)}</h2>
+      <div style="color:var(--dim)">${ok.length} usable candidates${bad.length ? `, ${bad.length} not 16:9` : ""}${d.pinned ? " &middot; manually pinned" : " &middot; chosen automatically"}</div></div>
+      <span style="flex:1"></span>
+      ${d.pinned ? '<button id="unpin">Revert to automatic</button>' : ""}
+      <button id="rescan">Refresh candidates</button><button id="close">Close</button></div>
+    ${d.errors.length ? `<p class="err">Some sources failed: ${esc(d.errors.join("; "))}</p>` : ""}
+    <div class="cands">${ok.map(c => card(c, d)).join("") || '<p style="color:var(--dim)">No usable 16:9 backdrops found for this title.</p>'}</div>
+    ${bad.length ? `<details style="margin-top:14px"><summary style="cursor:pointer;color:var(--dim)">Not 16:9 (cannot be used)</summary><div class="cands" style="margin-top:10px">${bad.map(c => card(c, d)).join("")}</div></details>` : ""}`;
+  $("#close").onclick = closeModal;
+  $("#rescan").onclick = () => openCompare(d.key, true);
+  if ($("#unpin")) $("#unpin").onclick = async () => {
+    $("#unpin").disabled = true;
+    try { const row = await api("/api/unpin", {key: d.key}); updateRow(row); toast("Reverted to automatic choice"); openCompare(d.key); }
+    catch (e) { toast(e.message, true); $("#unpin").disabled = false; }
+  };
+  document.querySelectorAll("[data-pick]").forEach(b => b.onclick = async () => {
+    b.disabled = true; b.textContent = "Downloading...";
+    try { const row = await api("/api/pick", {key: d.key, src_id: b.dataset.pick}); updateRow(row); toast("Backdrop swapped"); openCompare(d.key); }
+    catch (e) { toast(e.message, true); b.disabled = false; b.textContent = "Use this image"; }
+  });
+}
+
+function updateRow(row) {
+  const i = S.all.findIndex(t => t.key === row.key);
+  if (i >= 0) S.all[i] = row;
+  render();
+}
+
+if (S.token) load(); else showLogin("");
+</script>
+</body>
+</html>
+'''
 
 def bd_mark_stale():
     """Make every entry due for a re-check; titles only re-download if a better image turns up."""
@@ -981,6 +1401,58 @@ class H(BaseHTTPRequestHandler):
         if not head:
             self.wfile.write(body)
 
+    def _authed(self, url):
+        tok = CFG["admin_token"]
+        if not tok:
+            return False
+        got = self.headers.get("X-Admin-Token") or urllib.parse.parse_qs(url.query).get("token", [""])[0]
+        return hmac.compare_digest(got.encode(), tok.encode())
+
+    def _json(self, code, obj):
+        self._send(code, json.dumps(obj).encode(), "application/json", extra={"Cache-Control": "no-store"})
+
+    def _api(self, method, url, parts):
+        if not CFG["backdrops_enabled"]:
+            return self._json(404, {"error": "backdrops are disabled (BACKDROPS_ENABLED)"})
+        if not CFG["admin_token"]:
+            return self._json(403, {"error": "Set ADMIN_TOKEN to use the backdrop browser"})
+        if not self._authed(url):
+            return self._json(403, {"error": "Wrong token"})
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
+        name = parts[1] if len(parts) > 1 else ""
+        try:
+            if method == "GET" and name == "titles":
+                return self._json(200, bd_titles())
+            if method == "GET" and name == "candidates":
+                it = bd_item_by_key(q.get("key", ""))
+                if not it:
+                    return self._json(404, {"error": "unknown title"})
+                return self._json(200, bd_candidates_view(it, refresh="refresh" in q))
+            if method == "POST" and name in ("pick", "unpin"):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+                it = bd_item_by_key(str(body.get("key", "")))
+                if not it:
+                    return self._json(404, {"error": "unknown title"})
+                e = bd_pick(it, str(body.get("src_id", ""))) if name == "pick" else bd_unpin(it)
+                lists = [lk for lk in list_defs() if any(ikey(x) == ikey(it) for x in load_items(lk))]
+                return self._json(200, bd_row(it, e, lists))
+        except (KeyError, ValueError) as ex:
+            return self._json(400, {"error": str(ex).strip("'\"")})
+        except Transient as ex:
+            return self._json(502, {"error": str(ex)})
+        except Exception as ex:
+            log.error("api error: %s", ex)
+            return self._json(500, {"error": "internal error"})
+        return self._json(404, {"error": "not found"})
+
+    def do_POST(self):
+        url = urllib.parse.urlparse(self.path)
+        parts = [p for p in url.path.split("/") if p]
+        if parts[:1] == ["api"]:
+            return self._api("POST", url, parts)
+        self._send(404, b"not found")
+
     def _backdrop(self, url, parts, head):
         q = parse_backdrop_request(parts[1:], urllib.parse.parse_qs(url.query))
         e = bd_resolve(q)
@@ -1009,6 +1481,25 @@ class H(BaseHTTPRequestHandler):
             if not CFG["backdrops_enabled"]:
                 return self._send(404, b"backdrops disabled", head=head)
             return self._backdrop(url, parts, head)
+
+        if parts[:1] == ["browse"] and CFG["backdrops_enabled"]:
+            return self._send(200, BROWSE_HTML.encode(), "text/html; charset=utf-8", head=head,
+                              extra={"Cache-Control": "no-store"})
+
+        if parts[:1] == ["api"]:
+            return self._api("GET", url, parts)
+
+        if parts[:1] == ["bdimg"] and len(parts) == 2 and CFG["backdrops_enabled"]:
+            e = BD_INDEX.get(parts[1].rsplit(".", 1)[0].replace("_", ":", 1))
+            f = BD_DIR / e["file"] if e and e.get("file") else None
+            if not f or not f.exists():
+                return self._send(404, b"no backdrop", head=head)
+            etag = '"' + hashlib.sha1((e["file"] + str(e.get("src_id"))).encode()).hexdigest()[:16] + '"'
+            hdr = {"ETag": etag, "Cache-Control": "no-cache"}
+            if self.headers.get("If-None-Match") == etag:
+                return self._send(304, b"", extra=hdr, head=head)
+            ctype = {".png": "image/png", ".webp": "image/webp"}.get(f.suffix, "image/jpeg")
+            return self._send(200, f.read_bytes(), ctype, extra=hdr, head=head)
 
         if parts[:1] == ["backdrops"] and len(parts) == 2 and CFG["backdrops_enabled"]:
             if parts[1] == "status":
