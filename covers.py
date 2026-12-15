@@ -40,6 +40,7 @@ ENV_MAP = {
     "BACKDROP_ON_DEMAND": "backdrop_on_demand", "BACKDROP_REFRESH_DAYS": "backdrop_refresh_days",
     "BACKDROP_CACHE_SECONDS": "backdrop_cache_seconds", "BACKDROP_BEST_OF_BOTH": "backdrop_best_of_both",
     "BACKDROP_PREFER_TEXTLESS": "backdrop_prefer_textless",
+    "BACKDROP_TVDB_MOVIES": "backdrop_tvdb_movies",
 }
 
 def _num(v):
@@ -63,12 +64,13 @@ def load_config():
         if k in cfg:
             cfg[k] = _num(cfg[k])
     for k in ("fallback_to_tmdb", "backdrops_enabled", "backdrop_prefetch", "backdrop_on_demand",
-              "backdrop_best_of_both", "backdrop_prefer_textless"):
+              "backdrop_best_of_both", "backdrop_prefer_textless", "backdrop_tvdb_movies"):
         if isinstance(cfg.get(k), str):
             cfg[k] = cfg[k].strip().lower() not in ("0", "false", "no", "off", "")
     # LISTS env: "key=username/slug" entries separated by newlines or commas
     raw = os.environ.get("LISTS", "")
-    entries = [e.strip() for e in raw.replace(",", "\n").splitlines() if e.strip()]
+    entries = [e.strip() for e in raw.replace(",", "\n").splitlines()
+               if e.strip() and not e.strip().startswith("#")]
     if entries:
         cfg["lists"] = []
         for e in entries:
@@ -89,6 +91,7 @@ def load_config():
     cfg.setdefault("backdrop_on_demand", False)      # also fetch titles NOT in your lists when asked
     cfg.setdefault("backdrop_refresh_days", 30)      # re-check for better art (0 = never)
     cfg.setdefault("backdrop_cache_seconds", 86400)
+    cfg.setdefault("backdrop_tvdb_movies", True)     # movies: also look for TVDB artwork (via IMDb id)
     cfg.setdefault("backdrop_best_of_both", True)    # shows: compare TVDB and TMDB, keep the best
     cfg.setdefault("backdrop_prefer_textless", True) # textless 1080p+ beats 4K with a title burned in
     cfg.setdefault("cache_seconds", 900)         # 0 = always revalidate (no-cache)
@@ -654,31 +657,79 @@ def tvdb_candidates(it):
                     "src_id": "tvdb:" + str(a.get("id") or a["image"])})
     return out, tvdb
 
+def tvdb_movie_candidates(it):
+    """TVDB movie artwork, found through the movie's IMDb id. Aspect filtering happens in bd_choose."""
+    if not CFG["tvdb_api_key"] or not it.get("imdb"):
+        return [], None
+    try:
+        r = tvdb_get(f"/search/remoteid/{it['imdb']}")
+        mid = next((x["movie"]["id"] for x in (r.get("data") or []) if (x.get("movie") or {}).get("id")), None)
+        if not mid:
+            return [], None
+        arts = ((tvdb_get(f"/movies/{mid}/extended").get("data") or {}).get("artworks")) or []
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return [], None
+        raise Transient(f"TVDB movie: {e}")
+    except Exception as e:
+        raise Transient(f"TVDB movie: {e}")
+    out = []
+    for a in arts:
+        if not a.get("image"):
+            continue
+        url = a["image"] if a["image"].startswith("http") else "https://artworks.thetvdb.com" + a["image"]
+        out.append({"source": "tvdb", "url": url, "width": a.get("width") or 0, "height": a.get("height") or 0,
+                    "lang": a.get("language"), "score": a.get("score") or 0,
+                    "src_id": "tvdb:" + str(a.get("id") or a["image"])})
+    return out, mid
+
+def head_size(url):
+    """File size in bytes via HEAD (0 if unknown). A larger file at the same resolution = less compression."""
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "cover-rotator/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return int(r.headers.get("Content-Length") or 0)
+    except Exception:
+        return 0
+
 def bd_gather(it):
-    primary, cands, ids = "tmdb", [], {}
-    if it["type"] == "show" and CFG["tvdb_api_key"]:
-        primary = "tvdb"
+    """Candidates from every source. Source order doesn't matter: the best image wins."""
+    cands, ids = [], {}
+    if it["type"] == "show":
         c, ids["tvdb"] = tvdb_candidates(it)
         cands += c
-    if it["type"] == "movie" or not cands or CFG["backdrop_best_of_both"]:
+        if not cands or CFG["backdrop_best_of_both"]:
+            c, ids["tmdb"] = tmdb_candidates(it)
+            cands += c
+    else:
         c, ids["tmdb"] = tmdb_candidates(it)
         cands += c
-    return cands, primary, ids
+        if CFG["backdrop_tvdb_movies"]:
+            c, tid = tvdb_movie_candidates(it)
+            cands += c
+    return cands, "any", ids
 
 def _tier(w):
     return 3 if w >= 3800 else 2 if w >= 2500 else 1 if w >= 1900 else 0
 
-def bd_choose(cands, primary):
-    """Resolution tier first (4K > 1440p > 1080p), then the preferred source, then rating."""
+def bd_choose(cands, primary=None):
+    """Textless first (when any 1280px+ textless exists), then resolution tier, then pixel count,
+    then the biggest file at that resolution (= least compressed), then community score."""
     ok = [c for c in cands if c["width"] and c["height"] and 1.6 <= c["width"] / c["height"] <= 1.9]
     if not ok:
         return None
     if CFG["backdrop_prefer_textless"]:
-        tl = [c for c in ok if not c["lang"] and c["width"] >= 1900]
+        tl = [c for c in ok if not c["lang"] and c["width"] >= 1280]
         if tl:
             ok = tl
-    ok.sort(key=lambda c: (_tier(c["width"]), c["source"] == primary, c["score"], c["width"]), reverse=True)
-    return ok[0]
+    ok.sort(key=lambda c: (_tier(c["width"]), c["width"] * c["height"], c["score"]), reverse=True)
+    top = [c for c in ok if (_tier(c["width"]), c["width"] * c["height"]) ==
+           (_tier(ok[0]["width"]), ok[0]["width"] * ok[0]["height"])]
+    if len(top) > 1:                                   # same resolution: prefer the least-compressed file
+        for c in top[:8]:
+            c["bytes"] = head_size(c["url"])
+        top.sort(key=lambda c: (c.get("bytes", 0), c["score"]), reverse=True)
+    return top[0]
 
 def bd_fetch(it, force=False):
     """Find, download and index the best backdrop for one title. Raises Transient on API errors."""
@@ -719,12 +770,22 @@ def bd_fetch(it, force=False):
                 (BD_DIR / e["file"]).unlink()
             except OSError:
                 pass
-        ne = dict(base, file=fname, width=best["width"], height=best["height"],
+        ne = dict(base, file=fname, bytes=len(data), width=best["width"], height=best["height"],
                   source=best["source"], src_id=best["src_id"], lang=best["lang"])
         _bd_store(key, ne)
         log.info("backdrop: %s -> %dx%d from %s (%.1f MB)", it.get("title"), best["width"],
                  best["height"], best["source"], len(data) / 1e6)
         return ne
+
+def bd_mark_stale():
+    """Make every entry due for a re-check; titles only re-download if a better image turns up."""
+    with BD_INDEX_LOCK:
+        for e in BD_INDEX.values():
+            e["checked"] = 0
+        tmp = BD_INDEX_FILE.with_suffix(".tmp")
+        with open(tmp, "w") as f:
+            json.dump(BD_INDEX, f)
+        os.replace(tmp, BD_INDEX_FILE)
 
 def bd_catalogue():
     seen, out = set(), []
@@ -956,6 +1017,8 @@ class H(BaseHTTPRequestHandler):
                 tok = urllib.parse.parse_qs(url.query).get("token", [""])[0]
                 if not CFG["admin_token"] or tok != CFG["admin_token"]:
                     return self._send(403, b"forbidden", head=head)
+                if "force" in urllib.parse.parse_qs(url.query):
+                    bd_mark_stale()
                 BD_WAKE.set()
                 return self._send(200, b"queued", head=head)
 
