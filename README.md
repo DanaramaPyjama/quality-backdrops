@@ -2,20 +2,28 @@
 
 > **This is a personal project, hosted at home. Feel free to use it under the licence, but please do not charge for it. No security has been baked in due to where I use it. No support is given. Use it at your own risk.**
 
-Retrieves the best quality available backdrops for your [AIOMetadata](https://github.com/cedya77/aiometadata)
-Jellyfin lists, and creates a rotating collection cover based on the contents of the lists within each collection.
-MDBList lists work too.
+Built for [AIOMetadata](https://github.com/cedya77/aiometadata) and the Jellyfin server it provides. It does two jobs for the
+lists and collections AIOMetadata gives your Jellyfin apps:
 
-Each list or collection gets **one permanent URL**. The image behind it switches to a random item from it
-every 48 hours (configurable). Use the URLs as collection cover images in Plex, Jellyfin, Emby, Kometa,
-dashboards and so on.
+1. **The best-quality backdrop for every title in your lists.** Use it as AIOMetadata's artwork override and
+   your Jellyfin apps show the highest-quality background available on the home screen and on each title's
+   details page. It also makes a small thumbnail for browse rows, so those don't download 4K images.
+2. **A rotating cover for each collection.** The image behind a collection's permanent URL switches to a
+   random title from the lists inside it every 48 hours (configurable).
+
+**The covers are designed only to work for AIOMetadata collections.** Using them anywhere else (Plex, Emby,
+Kometa and so on) isn't something I've tested or support. MDBList lists work as a source too.
+
+**Artwork caching:** covers only rotate if nothing caches the image. AIOMetadata's artwork cache needs an exception
+for the covers address, and apps that let you switch off their artwork cache should have it off. See
+[AIOMetadata / AIOStreams](#aiometadata--aiostreams).
 
 - **Movies** use TMDB backdrops, with TVDB and fanart.tv artwork compared where available
 - **TV shows and anime series** use TVDB backgrounds, compared with TMDB and fanart.tv
 - Prefers textless art, cycles through every item before repeating, never repeats back to back
 - Covers are only downloaded when an item is picked, so API usage is tiny
-- Optional **best-quality backdrop** service: the highest-resolution, least-compressed textless image
-  for every title in your lists, ready to use as a metadata override
+- **Best-quality backdrop service** (switch on with `BACKDROPS_ENABLED`): the highest-resolution,
+  least-compressed textless image for every title in your lists, with a cap on resolution if you want one
 - A **browser page** to see every backdrop, compare every candidate from every source, and swap in a different one
 - Single Python file (Pillow is the only dependency, for thumbnails). Multi-arch image (amd64 and arm64)
 
@@ -407,6 +415,10 @@ Yes:
 1. Make sure you're using AIOM's **poster proxy** settings.
 2. Add your subdomain (for example `covers.yourdomain.com`) to AIOM's **image cache** as an exception.
 3. Consider reducing the cache time to 12 or 24 hours.
+4. AIOMetadata answers image requests with a redirect that browsers may cache for up to 24 hours. A cover
+   only changes in your apps once that cache has expired, so a new cover can take a while to appear.
+5. In any Jellyfin app that lets you turn off its artwork or image cache, turn it off for the covers to rotate.
+   Set `CACHE_SECONDS: 0` here if you want clients to check for a new image every time.
 </details>
 
 <details>
