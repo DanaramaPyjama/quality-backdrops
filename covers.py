@@ -1073,6 +1073,40 @@ def _th_url(c):
         u = u.replace("/t/p/original/", f"/t/p/{sz}/")
     return u
 
+PV_DIR = DATA / "preview"
+
+def preview_file(src):
+    """A small copy of a stored image for the browse grid, so a page doesn't download dozens of 4K files.
+    Built on first use and kept in the data volume. Returns None if it can't be made (the original is used)."""
+    if not HAVE_PIL:
+        return None
+    try:
+        PV_DIR.mkdir(exist_ok=True)
+        dst = PV_DIR / (src.stem + ".jpg")
+        if dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime:
+            return dst
+        im = Image.open(src)
+        if im.format == "JPEG":
+            im.draft("RGB", (480, 480))
+        im = im.convert("RGB")
+        if im.width > 480:
+            im = im.resize((480, max(1, round(im.height * 480 / im.width))), Image.Resampling.LANCZOS)
+        tmp = dst.with_suffix(f".{threading.get_ident()}.tmp")
+        im.save(tmp, "JPEG", quality=72, optimize=True)
+        os.replace(tmp, dst)
+        return dst
+    except Exception as ex:
+        log.debug("preview failed for %s: %s", src.name, ex)
+        return None
+
+def preview_clear():
+    if PV_DIR.exists():
+        for f in PV_DIR.iterdir():
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
 def th_needed(e):
     if not thumbs_ok() or not e or not e.get("file"):
         return False
@@ -1715,6 +1749,7 @@ def bd_purge():
             for k, e in BD_INDEX.items():
                 _bd_alias_add(k, e)
     CAND_CACHE.clear()
+    preview_clear()
     log.info("backdrops purged: %d titles (hand picks kept)", n)
     return n
 
@@ -1772,6 +1807,7 @@ def bd_prune(keep_picks=True):
         except OSError:
             pass
     CAND_CACHE.clear()
+    preview_clear()
     n_art, b_art = art_purge()
     log.info("pruned: %d titles, %d stray files, %d stored lists, %d cached covers", len(keys), stray, len(stale), n_art)
     return {"titles": len(keys), "files": stray, "lists": len(stale), "covers": n_art, "bytes": size + b_art}
@@ -2053,6 +2089,17 @@ async function api(path, body) {
   if (!r.ok) throw new Error(j.error || r.statusText);
   return j;
 }
+
+// Images that fail to load (a busy server, a dropped connection) are retried a few times before giving up.
+document.addEventListener("error", e => {
+  const im = e.target;
+  if (!im || im.tagName !== "IMG" || !(im.getAttribute("src") || "").startsWith("/bdimg/")) return;
+  const n = +(im.dataset.retry || 0);
+  if (n >= 4) return;
+  im.dataset.retry = n + 1;
+  const base = im.getAttribute("src").replace(/&r=\d+$/, "");
+  setTimeout(() => { im.src = base + "&r=" + (n + 1); }, 300 * (n + 1) + Math.random() * 300);
+}, true);
 
 function copyText(t) {
   const done = () => toast("Copied");
@@ -2348,7 +2395,7 @@ function renderList() {
     <p style="color:var(--dim);margin:0 0 10px">Click a title to compare its images and choose one as this list's cover.</p>
     <div class="items">${items.map(i => `
       <div class="tile" data-item="${esc(i.key)}" style="${i.current ? "border-color:var(--ok)" : ""}">
-        <div class="img">${i.has_img ? `<img loading="lazy" src="/bdimg/${esc(i.key.replace(":", "_"))}?v=${esc(i.ver)}" alt="">` : '<div class="none">no preview</div>'}</div>
+        <div class="img">${i.has_img ? `<img loading="lazy" src="/bdimg/${esc(i.key.replace(":", "_"))}?pv=1&v=${esc(i.ver)}" alt="">` : '<div class="none">no preview</div>'}</div>
         <div class="meta"><div class="t">${esc(i.title)}</div>
           <div class="s">${i.type === "movie" ? "Movie" : "Show"}${i.year ? " &middot; " + esc(i.year) : ""}${i.current ? " &middot; current" : ""}</div></div></div>`).join("") || '<p style="color:var(--dim)">No matches.</p>'}</div>`;
   $("#close").onclick = closeModal;
@@ -2390,7 +2437,7 @@ function render() {
   $("#count").textContent = `${list.length} of ${S.all.length} titles`;
   $("#grid").innerHTML = slice.map(t => `
     <div class="tile" data-key="${esc(t.key)}">
-      <div class="img">${t.width ? `<img loading="lazy" src="/bdimg/${esc(t.key.replace(":", "_"))}?v=${esc(t.ver)}" alt="">` : '<div class="none">No backdrop</div>'}${t.th ? `<div class="inset" title="Thumbnail (${t.th.same ? "same picture as the backdrop" : "a different picture"})"><img loading="lazy" src="/bdimg/${esc(t.key.replace(":", "_"))}?th=1&v=${esc(t.th.ver)}" alt=""><span>thumb</span></div>` : ""}</div>
+      <div class="img">${t.width ? `<img loading="lazy" src="/bdimg/${esc(t.key.replace(":", "_"))}?pv=1&v=${esc(t.ver)}" alt="">` : '<div class="none">No backdrop</div>'}${t.th ? `<div class="inset" title="Thumbnail (${t.th.same ? "same picture as the backdrop" : "a different picture"})"><img loading="lazy" src="/bdimg/${esc(t.key.replace(":", "_"))}?th=1&pv=1&v=${esc(t.th.ver)}" alt=""><span>thumb</span></div>` : ""}</div>
       <div class="meta"><div class="t">${esc(t.title)}</div>
         <div class="s">${t.type === "movie" ? "Movie" : "Show"}${t.year ? " &middot; " + esc(t.year) : ""} &middot; ${esc(t.lists.slice(0, 2).join(", "))}${t.lists.length > 2 ? " +" + (t.lists.length - 2) : ""}</div>
         <div class="badges">${badge(t)}</div></div></div>`).join("");
@@ -2763,6 +2810,10 @@ def worker():
         time.sleep(600)
 
 # --------------------------------------------------------------------------- web
+class BigQueueServer(ThreadingHTTPServer):
+    request_queue_size = 256          # the default of 5 drops connections when a page asks for dozens of images at once
+    daemon_threads = True
+
 PUBLIC_IMG_PREFIXES = ("/cover/", "/backdrop/", "/thumb/")
 
 class H(BaseHTTPRequestHandler):
@@ -2966,6 +3017,9 @@ class H(BaseHTTPRequestHandler):
             f = BD_DIR / (th["file"] if th else e["file"]) if e and e.get("file") else None
             if not f or not f.exists():
                 return self._send(404, b"no backdrop", head=head)
+            pv = "pv" in urllib.parse.parse_qs(url.query)
+            if pv:
+                f = preview_file(f) or f
             etag = '"' + hashlib.sha1((f.name + str(e.get("src_id")) + str((th or {}).get("checked"))).encode()).hexdigest()[:16] + '"'
             hdr = {"ETag": etag, "Cache-Control": "no-cache"}
             if self.headers.get("If-None-Match") == etag:
@@ -3041,7 +3095,7 @@ def main():
             threading.Thread(target=bd_worker, daemon=True).start()
         if CFG["thumbs_enabled"] and not HAVE_PIL:
             log.warning("Pillow is not installed - thumbnails are disabled")
-        srv = ThreadingHTTPServer(("0.0.0.0", CFG["port"]), H)
+        srv = BigQueueServer(("0.0.0.0", CFG["port"]), H)
         log.info("listening on :%s", CFG["port"])
         srv.serve_forever()
     elif cmd == "sync":

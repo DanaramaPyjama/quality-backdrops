@@ -247,3 +247,9 @@ push to `main` and on `v*` tags. After the first run, set the package to **Publi
 Packages, quality-backdrops, Package settings) so others can pull it without logging in. Image names
 must be lowercase.
 
+## The browse page's small previews
+
+To keep `/browse` fast, the grid shows small preview copies (480 px wide, about 10 to 30 KB) of each stored
+image, not the 4K files. They are made the first time a title is shown and kept in `/data/preview/`. They are
+safe to delete and are rebuilt when needed. The compare window and the `/backdrop/...` URLs still use the
+full-size images.
