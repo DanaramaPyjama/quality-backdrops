@@ -4,11 +4,18 @@ ENV PYTHONUNBUFFERED=1 \
     DATA_DIR=/data \
     COVERS_CONFIG=/config/config.json
 
+# Pick up Debian's latest security fixes on every build
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/*
+
 RUN useradd --uid 1000 --create-home app \
  && mkdir -p /data /config \
  && chown app:app /data
 
-RUN pip install --no-cache-dir pillow
+# pip is only needed to install Pillow, so it is removed afterwards (the app itself uses the standard library)
+RUN pip install --no-cache-dir pillow \
+ && pip uninstall -y pip setuptools wheel
 
 WORKDIR /app
 COPY covers.py .
