@@ -1,0 +1,249 @@
+# Quality Backdrops: advanced reference
+
+The [README](../README.md) covers what the app is, a basic Docker deployment, and day-to-day use in the browser. This page holds the detail.
+
+Contents: [Lists](#lists) · [All variables](#configuration) · [Endpoints](#endpoints) · [Forcing a refresh by URL](#forcing-a-refresh) · [Best-quality backdrops](#best-quality-backdrops) · [Reverse proxy and CORS](#behind-a-reverse-proxy) · [Notes](#notes)
+
+## Lists
+
+### From AIOMetadata (recommended)
+
+In AIOMetadata, open your configuration and use the **Jellyfin** button to get the server address
+(`https://aiometadata.example.com/jellyfin/<configuration-id>`), the username and the client password.
+Then in `/browse` > **Settings**:
+
+1. Paste the address, username and password and press **Connect and save**.
+2. Press **Load lists**, tick the lists you want and press **Save lists**.
+
+Every list is shown with a **cover key**, which is its permanent address `/cover/<key>.jpg`. Keys are
+suggested from the list path (`film-watchlist`); to keep an address you already use, type the same key.
+You can also tick a whole collection (for example `Film`): its cover is then a random item from the lists you have ticked inside it (lists you did not tick are not included), so you get one URL for the collection as well as one per list. Next Up and Upcoming (the home-screen rows that aren't visible in AIOMetadata's own UI) are offered too.
+Only libraries visible to the user are listed.
+
+Notes:
+- Movies are identified by their TMDB id and shows by TVDB, falling back to TMDB. Movie TVDB ids from
+  AIOMetadata are unreliable, so they're ignored.
+- Anime with only MyAnimeList/AniList/Kitsu ids are matched on TVDB by name (and year). Each match is
+  logged and remembered in `/data/jf_names.json`.
+- The password is stored **in plain text** in `/data/settings.json` inside the data volume, and is never
+  shown again by the UI or API.
+- `JELLYFIN_URL`, `JELLYFIN_USER` and `JELLYFIN_PASSWORD` can be set as variables instead; the Settings
+  tab wins when both exist.
+- If you set a `LISTS` variable too, those lists still work and win on key clashes. You can delete `LISTS`
+  once you've re-enabled the same keys in Settings; the history for a key is kept.
+
+### From MDBList
+
+Needs `MDBLIST_API_KEY`. One per line in the `LISTS` variable, `key=username/list-slug`. The slug comes from the list's mdblist.com address
+(`mdblist.com/lists/<username>/<slug>`). A slug without the username returns a 404. Lines starting
+with `#` are ignored.
+
+The key becomes the cover URL: `http://<host>:8099/cover/<key>.jpg`
+
+### Next Up and Upcoming
+
+A `LISTS` entry can also point at your MDBList account feeds. These use your API key, so they
+contain *your* shows:
+
+```
+nextup=@upnext                      # shows you're partway through
+upcoming=@upnext/upcoming?days=30   # shows with episodes airing soon
+```
+
+They behave like any other list, so each gets a rotating cover at `/cover/nextup.jpg`. Items are
+shows, identified by the show's own TVDB and TMDB ids. To see the raw feed and what was extracted:
+
+```bash
+docker compose exec quality-backdrops python covers.py probe
+```
+
+Prefer a file? Mount a `config.json` (see `config.example.json`) at `/config/config.json`.
+Environment variables override the file.
+
+## Configuration
+
+| Variable | Default | Notes |
+|---|---|---|
+| `MDBLIST_API_KEY` | empty | Only needed for MDBList lists (`LISTS`) |
+| `JELLYFIN_URL` / `JELLYFIN_USER` / `JELLYFIN_PASSWORD` | empty | AIOMetadata's Jellyfin address and login. Normally entered in the Settings tab instead |
+| `TMDB_API_KEY` | required | v3 key or v4 read token |
+| `TVDB_API_KEY` | empty | Without it, shows use TMDB and TVDB backdrops are skipped |
+| `TVDB_PIN` | empty | Only for subscriber-type TVDB keys |
+| `FANART_API_KEY` | empty | [fanart.tv](https://fanart.tv/get-an-api-key/) project key. Adds fanart.tv images to the backdrop comparison |
+| `FANART_CLIENT_KEY` | empty | Optional personal fanart.tv key (newer uploads appear sooner) |
+| `LISTS` | empty | MDBList lists, `key=username/slug`, one per line. Optional |
+| `BASE_URL` | `http://localhost:8099` | Public address, used only to display links |
+| `ROTATE_HOURS` | 48 | How often each cover changes |
+| `SYNC_HOURS` | 0 | `0` re-reads a list from its source only when its cover is about to rotate (one API call per list per rotation). Set e.g. `24` to also sync on a fixed schedule |
+| `IMAGE_SIZE` | `w1280` | Cover size from TMDB: `w780`, `w1280` or `original` |
+| `MIN_BACKDROP_WIDTH` | 1280 | Prefer cover art at least this wide |
+| `CACHE_MAX_MB` | 0 | Size limit for the cover image cache. When exceeded, the oldest images that are not a list's current cover are deleted (they're simply downloaded again if needed). `0` = unlimited |
+| `BACKDROP_MAX_WIDTH` | 0 | Largest backdrop to download, in pixels wide: `3840`, `2560`, `1920` or `1280`. `0` = the best available at any size. The best image at or under the limit is used; if every image is wider, the narrowest one is. Also in the Settings tab |
+| `COVER_MAX_WIDTH` | from `IMAGE_SIZE` (1280) | Largest cover image, in pixels wide: `3840`, `2560`, `1920` or `1280`. `0` = original size. Also in the Settings tab |
+| `FALLBACK_TO_TMDB` | true | Shows: use TMDB if TVDB has no background |
+| `CACHE_SECONDS` | 900 | How long browsers and apps may cache a cover. `0` makes them always check with the server first; the image is only re-sent when the pick has changed |
+| `ADMIN_TOKEN` | empty | Enables `/browse` management, `/rotate` and `/backdrops/run`. Empty means disabled |
+| `BACKDROPS_ENABLED` | false | Turns on the best-quality backdrop service (see [Best-quality backdrops](#best-quality-backdrops)) |
+| `BACKDROP_ON_DEMAND` | false | Also fetch titles that aren't in your lists when they are requested |
+| `BACKDROP_REFRESH_DAYS` | 30 | How often to re-check each title for better art. `0` means never |
+| `BACKDROP_CHECK_HOURS` | 6 | How often the backdrop worker wakes up to look for new or stale titles |
+| `BACKDROP_MAX_MB` | 0 | Size limit for the backdrop library. Once reached, no new titles are fetched (logged as a warning, shown as `over_limit` in `/backdrops/status`). Backdrops you pick by hand ignore the limit. `0` = unlimited |
+| `THUMBS_ENABLED` | true | Make small thumbnails served at `/thumb/...` (see [Best-quality backdrops](#best-quality-backdrops)) |
+| `THUMB_WIDTH` | 780 | Thumbnail width in pixels |
+| `THUMB_QUALITY` | 85 | Thumbnail JPEG quality |
+| `THUMB_DIFFERENT` | true | Thumbnail is a different picture from the backdrop. `false` just shrinks the backdrop. Also in the Settings tab |
+| `BACKDROP_FANART` | true | Use fanart.tv when `FANART_API_KEY` is set |
+| `BACKDROP_TVDB_MOVIES` | true | Movies: also compare TVDB artwork (found through the IMDb id) |
+| `BACKDROP_PREFER_TEXTLESS` | true | Textless art always beats art with a title on it |
+| `BACKDROP_CACHE_SECONDS` | 86400 | Cache lifetime sent with backdrops |
+| `PORT` | 8099 | |
+
+State and downloaded art live in the `/data` volume.
+
+## Endpoints
+
+| URL | Purpose |
+|---|---|
+| `/cover/<key>.jpg` | The rotating cover |
+| `/` | Redirects to `/browse` |
+| `/status` | JSON: current title and next rotation per list |
+| `/health` | Liveness check |
+| `/rotate/<key>?token=<ADMIN_TOKEN>` | Force a re-roll now |
+| `/backdrop/...` | Best-quality backdrop for a title (see [Best-quality backdrops](#best-quality-backdrops)) |
+| `/thumb/...` | Small thumbnail for a title, a different picture from its backdrop (same URL patterns as `/backdrop`) |
+| `/backdrops/status` | JSON: backdrop progress, resolution breakdown, disk use |
+| `/backdrops/run?token=<ADMIN_TOKEN>` | Start a backdrop pass now. Add `&force=1` to re-check every title (manual picks are kept) |
+| `/browse` | Browser page for backdrops and covers (needs `ADMIN_TOKEN` to load data) |
+
+## Forcing a refresh
+
+Everything here can also be done from the `/browse` page (see the README). These commands are for scripts and scheduled tasks. Call `/rotate/<key>` with your
+`ADMIN_TOKEN`. The key is the one shown for the list in **Settings** (or the name before the `=` in a `LISTS`
+entry, e.g. `watchlisttv=username/to-watch` is `watchlisttv`).
+
+```bash
+curl "https://covers.example.com/rotate/watchlisttv?token=YOUR_TOKEN"
+```
+
+It returns `rotated`, and that list's timer restarts from that moment. Reload the cover URL with
+Ctrl+F5, since browsers may cache covers. To see every list's current pick and when it next changes:
+
+```bash
+curl https://covers.example.com/status
+```
+
+`next_rotation` is a Unix timestamp. Keep the token private: it appears in the URL, so it ends up in
+reverse-proxy access logs. You may want to restrict `/rotate` to your LAN.
+
+## Best-quality backdrops
+
+Many metadata addons limit the quality of background art. With `BACKDROPS_ENABLED: "true"`, the app
+walks every title in your lists, gathers all the landscape backdrops from TMDB, TVDB and (with a key)
+fanart.tv, keeps the
+best one for each title, and serves it at a stable URL you can use as an override.
+
+**How the best image is chosen**
+1. **Textless first.** If a title has any textless backdrop 1280px or wider, only those are considered.
+2. **Highest resolution** next (4K, then 1440p, then 1080p), by exact pixel count.
+3. **At the same resolution, the largest file wins.** A bigger file at identical pixels means less compression.
+4. Community rating is the final tie-break. The source doesn't matter.
+
+Only 16:9-ish images are considered, so posters and banners are ignored. fanart.tv doesn't report pixel
+sizes, so its backgrounds are assumed to be 1920x1080 (shown as `~1920x1080`) until downloaded, when the
+real size is read from the file. Titles are re-checked every
+`BACKDROP_REFRESH_DAYS`, and an image is only downloaded again if a better one turns up.
+
+**URL patterns**
+```
+/backdrop/<tmdb_id>?type=movie|series
+/backdrop/<imdb_id>
+/backdrop/movie/<tmdb_id>
+/backdrop?tmdb_id=<id>&imdb_id=<id>&type=<type>
+```
+
+`type` matters because TMDB numbers movies and shows separately, so the same number can be a movie
+and a different show. Without `type`, an ambiguous id returns a 404 rather than guessing. IMDb ids are
+unique, so they never need a type. `type` accepts `movie`, `series`, `tv`, `show` or `anime`.
+Placeholders that arrive unfilled (a literal `{...}`, `undefined` and so on) are ignored.
+
+For example, in AIOMetadata's artwork override:
+```
+https://covers.example.com/backdrop/{tmdb_id}?type={type}
+```
+
+Titles that aren't in your lists return a 404 unless `BACKDROP_ON_DEMAND` is on, so the client
+falls back to its own art. Each response includes `X-Backdrop-Size` and `X-Backdrop-Source` headers.
+
+**Progress and disk use:** `/backdrops/status`. Expect roughly 1 to 1.5 MB per 4K title, so around 1 GB
+for 800 titles.
+
+### Thumbnails
+
+Every title also gets a **thumbnail**: a small (780px wide by default, roughly 10 to 100 KB) image at a
+parallel URL.
+
+| Image | URL | Typical size |
+|---|---|---|
+| Backdrop | `/backdrop/{tmdb_id}?type={type}` | up to 4K |
+| Thumbnail | `/thumb/{tmdb_id}?type={type}` | 780px wide |
+
+The URL accepts the same forms as `/backdrop`. Use it wherever an app asks for a small landscape image.
+
+By default the thumbnail is **a different picture from the backdrop**, so a title looks different on a
+list card than on its detail page. The app picks the next-best textless image and rejects anything that
+is the same picture as the backdrop (even when it comes from another source at another resolution). If a
+title only has one usable image, the thumbnail is that image made smaller. Set `THUMB_DIFFERENT: "false"`
+to always shrink the backdrop instead.
+
+If a thumbnail hasn't been built yet, `/thumb/...` serves the backdrop in the meantime (response header
+`X-Thumb-Fallback: 1`). Thumbnails need Pillow, which the Docker image includes. Without it, thumbnails
+are switched off.
+
+### What the refresh and size settings control
+
+| I want to change... | Setting |
+|---|---|
+| How often each list's cover changes | `ROTATE_HOURS` |
+| How often a list's contents are re-read from its source | `SYNC_HOURS` (`0` = only when it rotates) |
+| How often backdrops are re-checked for better art | `BACKDROP_REFRESH_DAYS` (and `BACKDROP_CHECK_HOURS` for how often the worker looks) |
+| Disk used by cover images | `CACHE_MAX_MB` |
+| Disk used by backdrops and thumbnails | `BACKDROP_MAX_MB` |
+
+## Updating
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+Your covers, backdrops and rotation schedule are kept in the `/data` volume, so updates and restarts
+don't re-roll anything.
+
+## Behind a reverse proxy
+
+Point your proxy (Traefik, Caddy, nginx) at port 8099 and set `BASE_URL` to the public HTTPS
+address. Covers and backdrops are safe to expose. `/rotate` and `/backdrops/run` stay off unless
+`ADMIN_TOKEN` is set.
+
+### Using the images from other web apps
+
+`/cover/...`, `/backdrop/...` and `/thumb/...` send CORS headers (`Access-Control-Allow-Origin: *`), so a web
+app on another address, such as AIOStreams' web client, can load them with `fetch` or a `crossorigin` image
+without a browser error. Nothing under `/api` or `/browse` does, so the management page can't be read from
+another site. If a reverse proxy adds its own CORS headers, make sure it doesn't duplicate them.
+
+## Notes
+
+- Media apps may cache cover images. If a collection doesn't pick up a new cover, refresh its image
+  in the app. The server is serving the new one.
+- Anime **movies** use TMDB for covers (MDBList gives no TVDB id for movies).
+- Needs outbound access to `api.mdblist.com`, `api.themoviedb.org`, `image.tmdb.org`,
+  `api4.thetvdb.com`, `artworks.thetvdb.com`, and for fanart.tv `webservice.fanart.tv` and `assets.fanart.tv`.
+- The data volume is written as UID 1000. For a bind mount, `chown 1000:1000` the folder.
+
+## Publishing your own fork
+
+Push to GitHub; the included workflow builds and publishes `ghcr.io/<you>/quality-backdrops` on every
+push to `main` and on `v*` tags. After the first run, set the package to **Public** (GitHub profile,
+Packages, quality-backdrops, Package settings) so others can pull it without logging in. Image names
+must be lowercase.
+
