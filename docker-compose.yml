@@ -1,7 +1,7 @@
 services:
-  cover-rotator:
-    image: ghcr.io/danaramapyjama/cover-rotator:latest
-    container_name: cover-rotator
+  quality-backdrops:
+    image: ghcr.io/danaramapyjama/quality-backdrops:latest
+    container_name: quality-backdrops
     restart: unless-stopped
     ports:
       - "8099:8099"

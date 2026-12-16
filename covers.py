@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-cover-rotator: rotating, randomly-picked landscape "covers" for MDBList lists.
+quality-backdrops: the best-quality backdrops for your AIOMetadata (Jellyfin) lists, plus rotating collection covers.
 
 Art sources: movies -> TMDB backdrops, TV shows & anime -> TVDB backgrounds.
 
@@ -172,7 +172,7 @@ def settings_save():
 
 # --------------------------------------------------------------------------- http
 def http_get(url, headers=None, retries=4, data=None, method=None):
-    h = {"User-Agent": "cover-rotator/1.0", "Accept": "*/*"}
+    h = {"User-Agent": "quality-backdrops/1.0", "Accept": "*/*"}
     h.update(headers or {})
     shown = url.split("?")[0]                    # never log API keys
     for attempt in range(retries):
@@ -785,7 +785,7 @@ def tvdb_movie_candidates(it):
 def head_size(url):
     """File size in bytes via HEAD (0 if unknown). A larger file at the same resolution = less compression."""
     try:
-        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "cover-rotator/1.0"})
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "quality-backdrops/1.0"})
         with urllib.request.urlopen(req, timeout=20) as r:
             return int(r.headers.get("Content-Length") or 0)
     except Exception:
@@ -1241,7 +1241,7 @@ def jf_conf():
 
 def _jf_headers(conf, token=None):
     dev = hashlib.sha1((conf["url"] + conf["user"]).encode()).hexdigest()[:16]
-    auth = f'MediaBrowser Client="cover-rotator", Device="cover-rotator", DeviceId="{dev}", Version="1.0"'
+    auth = f'MediaBrowser Client="quality-backdrops", Device="quality-backdrops", DeviceId="{dev}", Version="1.0"'
     if token:
         auth += f', Token="{token}"'
     return {"Authorization": auth, "X-Emby-Authorization": auth, "Accept": "application/json"}
@@ -1852,7 +1852,7 @@ BROWSE_HTML = r'''<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Cover Rotator</title>
+<title>Quality Backdrops</title>
 <style>
 :root{--bg:#101216;--panel:#181b21;--line:#2a2f38;--text:#e8eaee;--dim:#8d95a3;--accent:#6ea8fe;--ok:#3ecf8e;--warn:#f5b84b;--bad:#ef6b6b}
 *{box-sizing:border-box}
@@ -1935,7 +1935,7 @@ table.lt tr.miss td{opacity:.55}
 </head>
 <body>
 <div id="login">
-  <h2 style="margin-top:0">Cover Rotator</h2>
+  <h2 style="margin-top:0">Quality Backdrops</h2>
   <p>Enter your <code>ADMIN_TOKEN</code> to manage backdrops, thumbnails and covers. It stays in this browser tab only.</p>
   <input id="tok" type="password" placeholder="ADMIN_TOKEN" autocomplete="off">
   <div id="loginerr" class="err"></div>
@@ -1943,7 +1943,7 @@ table.lt tr.miss td{opacity:.55}
 </div>
 
 <header id="bar" style="display:none">
-  <h1>Cover Rotator</h1>
+  <h1>Quality Backdrops</h1>
   <div class="tabs"><button id="tabB" class="on">Backdrops</button><button id="tabC">Covers</button><button id="tabS">Settings</button><button id="tabM">Maintenance</button></div>
   <span id="bfilters" style="display:contents">
   <input id="q" type="search" placeholder="Search title" size="18">
@@ -2677,7 +2677,7 @@ def worker():
 
 # --------------------------------------------------------------------------- web
 class H(BaseHTTPRequestHandler):
-    server_version = "cover-rotator"
+    server_version = "quality-backdrops"
 
     def log_message(self, fmt, *a):
         log.debug(fmt, *a)

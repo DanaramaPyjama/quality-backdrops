@@ -1,13 +1,14 @@
-# Cover Rotator
+# Quality Backdrops
 
 > **This is a personal project, hosted at home. Feel free to use it under the licence, but please do not charge for it. No security has been baked in due to where I use it. No support is given. Use it at your own risk.**
 
-Rotating, random landscape "covers" for your [AIOMetadata](https://github.com/cedya77/aiometadata) (Jellyfin) or [MDBList](https://mdblist.com) lists, plus the
-best-quality backdrop for every title in them.
+Retrieves the best quality available backdrops for your [AIOMetadata](https://github.com/cedya77/aiometadata)
+Jellyfin lists, and creates a rotating collection cover based on the contents of the lists within each collection.
+MDBList lists work too.
 
-Each list gets **one permanent URL**. The image behind it switches to a random item from that
-list every 48 hours (configurable). Use the URLs as collection cover images in Plex, Jellyfin,
-Emby, Kometa, dashboards and so on.
+Each list or collection gets **one permanent URL**. The image behind it switches to a random item from it
+every 48 hours (configurable). Use the URLs as collection cover images in Plex, Jellyfin, Emby, Kometa,
+dashboards and so on.
 
 - **Movies** use TMDB backdrops, with TVDB and fanart.tv artwork compared where available
 - **TV shows and anime series** use TVDB backgrounds, compared with TMDB and fanart.tv
@@ -33,7 +34,7 @@ then start it. Everything is configured inside the compose file; there is no sep
 
 **Linux / macOS**
 ```bash
-curl -O https://raw.githubusercontent.com/DanaramaPyjama/cover-rotator/main/docker-compose.yml
+curl -O https://raw.githubusercontent.com/DanaramaPyjama/quality-backdrops/main/docker-compose.yml
 nano docker-compose.yml    # add your keys (and an ADMIN_TOKEN)
 docker compose up -d
 docker compose logs -f
@@ -41,7 +42,7 @@ docker compose logs -f
 
 **Windows (PowerShell, Docker Desktop)**
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/DanaramaPyjama/cover-rotator/main/docker-compose.yml -OutFile docker-compose.yml
+Invoke-WebRequest https://raw.githubusercontent.com/DanaramaPyjama/quality-backdrops/main/docker-compose.yml -OutFile docker-compose.yml
 notepad docker-compose.yml    # add your keys (and an ADMIN_TOKEN)
 docker compose up -d
 docker compose logs -f
@@ -99,7 +100,7 @@ They behave like any other list, so each gets a rotating cover at `/cover/nextup
 shows, identified by the show's own TVDB and TMDB ids. To see the raw feed and what was extracted:
 
 ```bash
-docker compose exec cover-rotator python covers.py probe
+docker compose exec quality-backdrops python covers.py probe
 ```
 
 Prefer a file? Mount a `config.json` (see `config.example.json`) at `/config/config.json`.
@@ -408,9 +409,9 @@ If AIOMetadata is an addon in AIOStreams, you may also want to stop AIOStreams c
 
 ## Publishing your own fork
 
-Push to GitHub; the included workflow builds and publishes `ghcr.io/<you>/cover-rotator` on every
+Push to GitHub; the included workflow builds and publishes `ghcr.io/<you>/quality-backdrops` on every
 push to `main` and on `v*` tags. After the first run, set the package to **Public** (GitHub profile,
-Packages, cover-rotator, Package settings) so others can pull it without logging in. Image names
+Packages, quality-backdrops, Package settings) so others can pull it without logging in. Image names
 must be lowercase.
 
 ## Credits
