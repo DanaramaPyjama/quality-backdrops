@@ -532,7 +532,13 @@ def load_items(key):
 def sync_list(key):
     src = list_defs()[key]["source"]
     log.info("syncing %s (%s)", key, src)
-    items = jf_items(src[len("jellyfin:"):]) if src.startswith("jellyfin:") else mdblist_items(src)
+    PROG["sync"] = {"state": "running", "current": key, "since": time.time(), "last": PROG["sync"].get("last")}
+    try:
+        items = jf_items(src[len("jellyfin:"):]) if src.startswith("jellyfin:") else mdblist_items(src)
+    except Exception:
+        PROG["sync"] = {"state": "idle", "last": {"key": key, "at": time.time(), "error": True, "n": 0}}
+        raise
+    PROG["sync"] = {"state": "idle", "last": {"key": key, "at": time.time(), "n": len(items)}}
     if not items:
         log.warning("%s returned 0 items - keeping previous copy", key)
         return
@@ -1591,6 +1597,7 @@ class Busy(Exception):
     pass
 
 MAINT = {"busy": None}
+PROG = {"bd": {"state": "idle"}, "th": {"state": "idle"}, "sync": {"state": "idle"}, "next": None}
 MAINT_LOCK = threading.Lock()
 BD_WORKER_ON = False
 
@@ -1649,6 +1656,64 @@ def bd_purge():
     log.info("backdrops purged: %d titles (hand picks kept)", n)
     return n
 
+def _bd_entry_files(e):
+    return [f for f in (e.get("file"), (e.get("th") or {}).get("file")) if f]
+
+def bd_orphans(keep_picks=True):
+    """Index entries for titles that are in none of the lists you are using, and list files nobody uses."""
+    live = {ikey(i) for i in bd_catalogue()}
+    keys = [k for k, e in BD_INDEX.items() if k not in live
+            and not (keep_picks and (e.get("pin") or (e.get("th") or {}).get("pin")))]
+    size = 0
+    for k in keys:
+        for f in _bd_entry_files(BD_INDEX[k]):
+            try:
+                size += (BD_DIR / f).stat().st_size
+            except OSError:
+                pass
+    stale = [f for f in LISTS.glob("*.json") if f.stem not in list_defs()]
+    return keys, size, stale
+
+def bd_prune(keep_picks=True):
+    """Remove everything that belongs to titles that are not in any list you use: their backdrops, thumbnails,
+    cached covers and the stored copies of lists you have unticked."""
+    with BD_FETCH_LOCK:
+        keys, size, stale = bd_orphans(keep_picks)
+        for k in keys:
+            for f in _bd_entry_files(BD_INDEX[k]):
+                try:
+                    (BD_DIR / f).unlink()
+                except OSError:
+                    pass
+            del BD_INDEX[k]
+        used = {f for e in BD_INDEX.values() for f in _bd_entry_files(e)}
+        stray = 0
+        for f in BD_DIR.iterdir():                       # files no title points at any more
+            if f.is_file() and f.name not in used and f.name != BD_INDEX_FILE.name:
+                try:
+                    size += f.stat().st_size
+                    f.unlink()
+                    stray += 1
+                except OSError:
+                    pass
+        BD_ALIAS.clear()
+        with BD_INDEX_LOCK:
+            tmp = BD_INDEX_FILE.with_suffix(".tmp")
+            with open(tmp, "w") as fh:
+                json.dump(BD_INDEX, fh)
+            os.replace(tmp, BD_INDEX_FILE)
+            for k, e in BD_INDEX.items():
+                _bd_alias_add(k, e)
+    for f in stale:
+        try:
+            f.unlink()
+        except OSError:
+            pass
+    CAND_CACHE.clear()
+    n_art, b_art = art_purge()
+    log.info("pruned: %d titles, %d stray files, %d stored lists, %d cached covers", len(keys), stray, len(stale), n_art)
+    return {"titles": len(keys), "files": stray, "lists": len(stale), "covers": n_art, "bytes": size + b_art}
+
 def th_reset_all():
     n = 0
     with BD_FETCH_LOCK:
@@ -1666,6 +1731,13 @@ def th_reset_all():
                 n += 1
     return n
 
+def _orphan_stats():
+    out = {}
+    for keep in (True, False):
+        keys, size, stale = bd_orphans(keep)
+        out["keep_picks" if keep else "all"] = {"titles": len(keys), "mb": round(size / 1048576, 1), "lists": len(stale)}
+    return out
+
 def maint_stats():
     files = [f for f in ART.iterdir() if f.is_file()]
     keep = {st.get("file") for st in STATE["lists"].values() if st.get("file")}
@@ -1676,7 +1748,21 @@ def maint_stats():
             "thumbs": {"count": len(ths), "mb": round(sum(t.get("bytes", 0) for t in ths) / 1048576, 1),
                        "same_as_backdrop": sum(1 for t in ths if t.get("same")),
                        "enabled": thumbs_ok(), "pillow": HAVE_PIL},
+            "orphans": _orphan_stats(),
             "lists": len(list_defs()), "busy": MAINT["busy"]}
+
+def progress_view():
+    now = time.time()
+
+    def one(p):
+        o = {k: p.get(k) for k in ("state", "total", "done", "current", "errors", "stopped", "prev")}
+        if p.get("state") == "running" and p.get("done"):
+            rate = p["done"] / max(1e-6, now - p["started"])
+            o["per_min"] = round(rate * 60, 1)
+            o["eta_s"] = int((p["total"] - p["done"]) / rate) if rate else None
+        return o
+    return {"bd": one(PROG["bd"]), "th": one(PROG["th"]), "sync": PROG["sync"], "next": PROG["next"],
+            "busy": MAINT["busy"], "enabled": CFG["backdrops_enabled"], "now": now}
 
 def _bg(name, fn):
     if not MAINT_LOCK.acquire(blocking=False):
@@ -1695,6 +1781,13 @@ def _bg(name, fn):
 
 def maint_run(action, opts=None):
     opts = opts or {}
+    if action == "run_pass":
+        if not CFG["backdrops_enabled"]:
+            raise ValueError("backdrops are switched off (BACKDROPS_ENABLED)")
+        if PROG["bd"].get("state") == "running" or PROG["th"].get("state") == "running":
+            return "A backdrop run is already in progress - see the progress panel."
+        bd_kick()
+        return "Started a backdrop run: it fetches everything that is still waiting, then builds thumbnails."
     if action == "purge_art":
         n, b = art_purge()
         return f"Removed {n} cached cover images ({b / 1048576:.1f} MB). Current covers were kept."
@@ -1732,6 +1825,10 @@ def maint_run(action, opts=None):
         n = bd_purge()
         bd_kick()
         return f"Deleted {n} backdrops and thumbnails (hand picks kept). Downloading everything again now."
+    if action == "prune":
+        r = bd_prune(keep_picks=opts.get("keep_picks", True) is not False)
+        return (f"Removed {r['titles']} titles that are in no list ({r['bytes'] / 1048576:.1f} MB freed, "
+                f"{r['covers']} cached covers, {r['lists']} stored copies of unticked lists).")
     if action == "rebuild_thumbs":
         if not thumbs_ok():
             raise ValueError("thumbnails are disabled (THUMBS_ENABLED or Pillow missing)")
@@ -1819,6 +1916,10 @@ table.lt tr.miss td{opacity:.55}
 .pat code{flex:1;background:#0f1117;border:1px solid var(--line);border-radius:6px;padding:7px 10px;overflow-x:auto;white-space:nowrap;font-size:12px}
 .sortbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:0 0 12px;color:var(--dim)}
 .sortbar select{background:#0f1117;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:5px 8px;font:inherit}
+.prog{margin-bottom:16px}.prog .pr{padding:10px 0;border-top:1px solid var(--line)}.prog .pr:first-of-type{border-top:0}
+.prog .top{display:flex;justify-content:space-between;gap:10px;margin-bottom:6px}.prog .top b{font-weight:600}.prog .top span{color:var(--dim)}
+.bar{height:8px;border-radius:5px;background:#0f1117;border:1px solid var(--line);overflow:hidden}.bar i{display:block;height:100%;background:var(--accent,#6ea8fe);transition:width .6s}
+.bar.idle i{background:#3a7d5c}.prog .sub{color:var(--dim);font-size:12px;margin-top:5px;min-height:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .copybtn{padding:2px 8px;font-size:11px}
 </style>
 </head>
@@ -1930,7 +2031,7 @@ async function load() {
 }
 
 function setTab(t) {
-  S.tab = t;
+  S.tab = t; if (t !== "m") stopProg();
   $("#tabB").className = t === "b" ? "on" : ""; $("#tabC").className = t === "c" ? "on" : ""; $("#tabM").className = t === "m" ? "on" : ""; $("#tabS").className = t === "s" ? "on" : "";
   $("#swrap").classList.toggle("hide", t !== "s");
   $("#bfilters").classList.toggle("hide", t !== "b");
@@ -2019,12 +2120,15 @@ async function renderMaint() {
   try { st = await api("/api/stats"); } catch (e) { $("#mwrap").innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
   const bd = st.backdrops, a = st.art, th = st.thumbs;
   const lim = v => v ? ` of ${v} MB limit` : " (no limit)";
+  const orph = st.orphans[$("#m_keeppicks") && !$("#m_keeppicks").checked ? "all" : "keep_picks"];
   $("#mwrap").innerHTML = `
     <div class="cards">
       <div class="card"><h3>Cover cache</h3><div class="big">${a.mb} MB</div><div class="sub">${a.files} files, ${a.current_covers} in use${lim(a.limit_mb)}</div></div>
       <div class="card"><h3>Backdrops</h3><div class="big">${bd.with_backdrop} / ${bd.titles_in_lists}</div><div class="sub">${bd.disk_mb} MB${lim(bd.limit_mb)}${bd.over_limit ? " &middot; <span class='err'>limit reached</span>" : ""}<br>${bd.pending} waiting, ${bd.no_art_found} with no art found</div></div>
       <div class="card"><h3>Thumbnails</h3><div class="big">${th.enabled ? th.count : "off"}</div><div class="sub">${th.enabled ? th.mb + " MB &middot; " + th.same_as_backdrop + " reuse the backdrop (no other picture exists)" : (th.pillow ? "disabled (THUMBS_ENABLED)" : "Pillow is not installed")}</div></div>
     </div>
+    <div class="card prog" id="prog"><h3>Background work</h3><div id="progbody" style="color:var(--dim)">Loading...</div>
+      <div style="margin-top:10px"><button id="runpass" ${S.bdOn ? "" : "disabled"}>Fetch what's waiting now</button></div></div>
     ${st.busy ? `<p class="notice">Running: ${esc(st.busy)}...</p>` : ""}
     <div class="act"><div class="txt"><b>Get new covers for every list</b><small>Picks a new random title for each list right now. Lists you chose to keep are skipped unless you tick the box.</small>
       <div style="margin-top:6px;display:flex;gap:14px;flex-wrap:wrap"><label class="chk"><input type="checkbox" id="m_purge"> Purge the cover cache first (re-download the images)</label><label class="chk"><input type="checkbox" id="m_kept"> Include kept covers</label></div></div>
@@ -2033,12 +2137,27 @@ async function renderMaint() {
       <button data-act="purge_art">Purge cache</button></div>
     <div class="act"><div class="txt"><b>Re-read all lists</b><small>Fetches every list again from AIOMetadata (or MDBList) so new additions and removals show up. Run this after changing which lists are ticked in Settings.</small></div>
       <button data-act="sync_lists">Re-read lists</button></div>
+    <div class="act"><div class="txt"><b>Remove items not in a list</b><small>${orph.titles ? `${orph.titles} titles (${orph.mb} MB) are stored but belong to no list you use now` : "Nothing to remove right now"}${orph.lists ? `, plus ${orph.lists} saved copies of unticked lists` : ""}. This deletes their backdrops, thumbnails and cached covers. Use it after unticking lists.</small>
+      <div style="margin-top:6px"><label class="chk"><input type="checkbox" id="m_keeppicks" checked> Keep titles where I picked an image by hand</label></div></div>
+      <button class="danger" id="prune" ${S.bdOn && (orph.titles || orph.lists) ? "" : "disabled"}>Remove them</button></div>
     <div class="act"><div class="txt"><b>Re-check all backdrops</b><small>Looks again for a better image for every title. Only downloads when something better turns up. Your hand picks are kept.</small></div>
       <button data-act="recheck_backdrops" ${S.bdOn ? "" : "disabled"}>Re-check</button></div>
     <div class="act"><div class="txt"><b>Rebuild thumbnails</b><small>Chooses and downloads every thumbnail again. Hand-picked thumbnails are kept.</small></div>
       <button data-act="rebuild_thumbs" ${S.bdOn && th.enabled ? "" : "disabled"}>Rebuild</button></div>
     <div class="act danger"><div class="txt"><b>Purge and re-download all backdrops</b><small>Deletes every backdrop and thumbnail, then downloads everything from scratch (this can take a while and uses a lot of bandwidth). Titles where you picked an image by hand are kept.</small></div>
       <button class="danger" data-act="purge_backdrops" ${S.bdOn ? "" : "disabled"}>Purge and re-download</button></div>`;
+  $("#m_keeppicks").onchange = () => { const o = st.orphans[$("#m_keeppicks").checked ? "keep_picks" : "all"]; $("#prune").disabled = !(S.bdOn && (o.titles || o.lists)); $("#prune").title = o.titles + " titles"; };
+  $("#prune").onclick = async () => {
+    const keep = $("#m_keeppicks").checked, o = st.orphans[keep ? "keep_picks" : "all"];
+    if (!confirm(`Delete ${o.titles} titles that are in no list (${o.mb} MB), their cached covers and ${o.lists} saved copies of unticked lists?`)) return;
+    $("#prune").disabled = true;
+    try { const r = await api("/api/maint", {action: "prune", keep_picks: keep}); toast(r.message); await refreshData(); renderMaint(); }
+    catch (e) { toast(e.message, true); $("#prune").disabled = false; }
+  };
+  $("#runpass").onclick = async () => {
+    try { const r = await api("/api/maint", {action: "run_pass"}); toast(r.message); setTimeout(pollProg, 800); } catch (e) { toast(e.message, true); }
+  };
+  startProg();
   document.querySelectorAll("[data-act]").forEach(b => b.onclick = async () => {
     const act = b.dataset.act;
     if (act === "purge_backdrops" && !confirm("Delete ALL backdrops and thumbnails (except hand picks) and download them again?")) return;
@@ -2051,6 +2170,36 @@ async function renderMaint() {
     } catch (e) { toast(e.message, true); b.disabled = false; }
   });
 }
+
+function fmtEta(sec) {
+  if (sec == null) return "";
+  if (sec < 90) return "about " + Math.max(1, Math.round(sec)) + " s left";
+  if (sec < 5400) return "about " + Math.round(sec / 60) + " min left";
+  return "about " + (sec / 3600).toFixed(1) + " h left";
+}
+function progRow(name, p, idleText) {
+  const run = p.state === "running", pct = p.total ? Math.min(100, Math.round(100 * p.done / p.total)) : 0;
+  const prev = p.prev ? `Last run: ${p.prev.done} of ${p.prev.total} done ${ago(p.prev.ended)}${p.prev.errors ? `, ${p.prev.errors} errors` : ""}.` : "";
+  const sub = run ? `${p.per_min ? p.per_min + " per min \u00b7 " : ""}${fmtEta(p.eta_s)}${p.current ? " \u00b7 now: " + esc(p.current) : ""}${p.errors ? ` \u00b7 ${p.errors} errors` : ""}`
+    : `${esc(idleText)} ${p.stopped ? "Stopped: " + esc(p.stopped) + ". " : ""}${esc(prev)}`;
+  return `<div class="pr"><div class="top"><b>${name}</b><span>${run ? `${p.done} of ${p.total} (${pct}%)` : "idle"}</span></div>
+    <div class="bar ${run ? "" : "idle"}"><i style="width:${run ? pct : 100}%"></i></div><div class="sub">${sub}</div></div>`;
+}
+async function pollProg() {
+  if (S.tab !== "m" || !$("#progbody")) { stopProg(); return; }
+  try {
+    const p = await api("/api/progress");
+    const sy = p.sync, l = sy.last;
+    const syncRow = `<div class="pr"><div class="top"><b>Lists</b><span>${sy.state === "running" ? "reading " + esc(sy.current) : "idle"}</span></div>
+      <div class="bar ${sy.state === "running" ? "" : "idle"}"><i style="width:${sy.state === "running" ? 40 : 100}%"></i></div>
+      <div class="sub">${l ? `Last read: ${esc(l.key)}${l.error ? " failed" : " (" + l.n + " titles)"} ${ago(l.at)}.` : "Lists are read when their cover rotates, or when you press Re-read lists."}</div></div>`;
+    const nxt = p.next ? `Next automatic check ${inH(p.next)}.` : "";
+    $("#progbody").innerHTML = syncRow + (p.enabled ? progRow("Backdrops", p.bd, "Nothing waiting. " + nxt) + progRow("Thumbnails", p.th, "Nothing waiting.") : "")
+      + (p.busy ? `<div class="sub" style="margin-top:6px">Maintenance task running: ${esc(p.busy)}</div>` : "");
+  } catch (e) { $("#progbody").textContent = e.message; }
+}
+function startProg() { stopProg(); pollProg(); S.pt = setInterval(pollProg, 2000); }
+function stopProg() { if (S.pt) { clearInterval(S.pt); S.pt = null; } }
 
 function ago(ts) {
   if (!ts) return "-"; const m = Math.round((Date.now() / 1000 - ts) / 60);
@@ -2418,32 +2567,49 @@ def bd_pass():
     todo = [i for i in items if not (ikey(i) in BD_INDEX and _bd_fresh(BD_INDEX[ikey(i)]))]
     if todo:
         log.info("backdrops: %d titles in lists, %d to fetch/refresh", len(items), len(todo))
+    bp = PROG["bd"] = {"state": "running" if todo else "idle", "total": len(todo), "done": 0, "current": "", "errors": 0,
+                       "started": time.time(), "ended": None, "stopped": "", "prev": PROG["bd"].get("prev")}
     for n, it in enumerate(todo):
         if n % 5 == 0 and bd_over_limit():
             log.warning("backdrops: BACKDROP_MAX_MB=%d reached (%.0f MB used) - stopping; "
                         "raise the limit to fetch the remaining titles", CFG["backdrop_max_mb"],
                         bd_disk_bytes() / 1048576)
+            bp["stopped"] = "size limit reached"
             break
+        bp["current"] = str(it.get("title") or "")
         try:
             bd_fetch(it)
         except Transient as e:
+            bp["errors"] += 1
             log.warning("backdrop %s: %s", it.get("title"), e)
+        bp["done"] = n + 1
         time.sleep(0.3)
+    bp.update(state="idle", current="", ended=time.time())
     if todo:
+        bp["prev"] = {"total": bp["total"], "done": bp["done"], "ended": bp["ended"], "errors": bp["errors"]}
         log.info("backdrops: pass complete")
     if thumbs_ok():
         ths = [i for i in items if th_needed(BD_INDEX.get(ikey(i)))]
         if ths:
             log.info("thumbnails: %d to build", len(ths))
+        tp = PROG["th"] = {"state": "running" if ths else "idle", "total": len(ths), "done": 0, "current": "", "errors": 0,
+                           "started": time.time(), "ended": None, "stopped": "", "prev": PROG["th"].get("prev")}
         for n, it in enumerate(ths):
             if n % 5 == 0 and bd_over_limit():
                 log.warning("thumbnails: BACKDROP_MAX_MB reached - stopping")
+                tp["stopped"] = "size limit reached"
                 break
+            tp["current"] = str(it.get("title") or "")
             try:
                 th_build(it)
             except Exception as ex:
+                tp["errors"] += 1
                 log.warning("thumbnail %s: %s", it.get("title"), ex)
+            tp["done"] = n + 1
             time.sleep(0.3)
+        tp.update(state="idle", current="", ended=time.time())
+        if ths:
+            tp["prev"] = {"total": tp["total"], "done": tp["done"], "ended": tp["ended"], "errors": tp["errors"]}
     return len(items)
 
 def bd_worker():
@@ -2456,7 +2622,9 @@ def bd_worker():
         except Exception as e:
             log.error("backdrop worker error: %s", e)
             wait = 600
+        PROG["next"] = time.time() + wait
         BD_WAKE.wait(wait)
+        PROG["next"] = None
         BD_WAKE.clear()
 
 # --------------------------------------------------------------------------- background worker
@@ -2525,6 +2693,8 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, jf_discover_view())
             if method == "POST" and name == "jf_lists":
                 return self._json(200, jf_save_lists(body))
+            if method == "GET" and name == "progress":
+                return self._json(200, progress_view())
             if method == "GET" and name == "stats":
                 return self._json(200, maint_stats())
             if method == "POST" and name == "maint":

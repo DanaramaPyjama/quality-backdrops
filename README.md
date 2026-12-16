@@ -293,6 +293,20 @@ AIOMetadata connection, list selection, and copyable **URL patterns**:
 or `series`). Each list tile on the Covers tab also has a Copy URL button. Set `BASE_URL` so copied links
 use your public address.
 
+#### Progress panel
+
+The top of the Maintenance tab shows what the background worker is doing right now: lists being read, backdrops
+being fetched and thumbnails being built, each with a progress bar, speed, estimated time left and the title
+currently being processed. It also shows the result of the last run and when the next automatic check is due.
+**Fetch what's waiting now** starts a run immediately instead of waiting for the next check.
+
+#### Removing items that are in no list
+
+When you untick a list, its titles stay stored on disk. **Remove items not in a list** (Maintenance) shows how
+many there are and deletes their backdrops, thumbnails, cached covers and the saved copies of unticked lists.
+Titles where you picked an image by hand are kept unless you untick the box. Titles fetched on demand
+(`BACKDROP_ON_DEMAND`) are not in any list either, so they are removed too.
+
 #### Maintenance tab
 
 Everything you'd otherwise do with URLs or the terminal:
