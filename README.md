@@ -124,6 +124,8 @@ Environment variables override the file.
 | `IMAGE_SIZE` | `w1280` | Cover size from TMDB: `w780`, `w1280` or `original` |
 | `MIN_BACKDROP_WIDTH` | 1280 | Prefer cover art at least this wide |
 | `CACHE_MAX_MB` | 0 | Size limit for the cover image cache. When exceeded, the oldest images that are not a list's current cover are deleted (they're simply downloaded again if needed). `0` = unlimited |
+| `BACKDROP_MAX_WIDTH` | 0 | Largest backdrop to download, in pixels wide: `3840`, `2560`, `1920` or `1280`. `0` = the best available at any size. The best image at or under the limit is used; if every image is wider, the narrowest one is. Also in the Settings tab |
+| `COVER_MAX_WIDTH` | 0 | Largest list-cover image: `780`, `1920`, `2560`, or `100000` for original size. `0` = use `IMAGE_SIZE`. Also in the Settings tab |
 | `FALLBACK_TO_TMDB` | true | Shows: use TMDB if TVDB has no background |
 | `CACHE_SECONDS` | 900 | How long browsers and apps may cache a cover. `0` makes them always check with the server first; the image is only re-sent when the pick has changed |
 | `ADMIN_TOKEN` | empty | Enables `/browse` management, `/rotate` and `/backdrops/run`. Empty means disabled |
@@ -135,7 +137,7 @@ Environment variables override the file.
 | `THUMBS_ENABLED` | true | Make small thumbnails served at `/thumb/...` (see below) |
 | `THUMB_WIDTH` | 780 | Thumbnail width in pixels |
 | `THUMB_QUALITY` | 85 | Thumbnail JPEG quality |
-| `THUMB_DIFFERENT` | true | Thumbnail is a different picture from the backdrop. `false` just shrinks the backdrop |
+| `THUMB_DIFFERENT` | true | Thumbnail is a different picture from the backdrop. `false` just shrinks the backdrop. Also in the Settings tab |
 | `BACKDROP_FANART` | true | Use fanart.tv when `FANART_API_KEY` is set |
 | `BACKDROP_TVDB_MOVIES` | true | Movies: also compare TVDB artwork (found through the IMDb id) |
 | `BACKDROP_PREFER_TEXTLESS` | true | Textless art always beats art with a title on it |
@@ -289,7 +291,7 @@ exact backdrop or thumbnail address for that title.
 
 #### Settings tab
 
-AIOMetadata connection, list selection, and copyable **URL patterns**:
+AIOMetadata connection, **image quality**, list selection, and copyable **URL patterns**:
 `/backdrop/{tmdb_id}?type={type}`, `/thumb/{tmdb_id}?type={type}` and `/cover/<key>.jpg` (`type` is `movie`
 or `series`). Each list tile on the Covers tab also has a Copy URL button. Set `BASE_URL` so copied links
 use your public address.
@@ -300,6 +302,14 @@ The top of the Maintenance tab shows what the background worker is doing right n
 being fetched and thumbnails being built, each with a progress bar, speed, estimated time left and the title
 currently being processed. It also shows the result of the last run and when the next automatic check is due.
 **Fetch what's waiting now** starts a run immediately instead of waiting for the next check, and **Stop the current run** ends one early. If you change lists while a run is going (untick, or Re-read lists), it drops titles that are no longer in a list instead of finishing the old queue.
+
+#### Image quality
+
+In **Settings > Image quality** you can choose the largest backdrop width (no limit, 4K, 1440p, 1080p or 720p),
+the largest list-cover size, and whether a thumbnail is a *different* picture from the backdrop or the *same*
+picture made smaller. Choices are saved in the data volume and override the environment variables. They apply
+to images downloaded from then on; the buttons on that card re-check stored backdrops or rebuild thumbnails to
+apply them to what you already have. Hand-picked images are never changed.
 
 #### Removing items that are in no list
 

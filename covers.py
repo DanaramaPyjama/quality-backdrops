@@ -45,7 +45,7 @@ ENV_MAP = {
     "FANART_CLIENT_KEY": "fanart_client_key", "BACKDROP_FANART": "backdrop_fanart",
     "CACHE_MAX_MB": "cache_max_mb", "BACKDROP_MAX_MB": "backdrop_max_mb",
     "BACKDROP_CHECK_HOURS": "backdrop_check_hours", "THUMBS_ENABLED": "thumbs_enabled",
-    "THUMB_WIDTH": "thumb_width", "THUMB_QUALITY": "thumb_quality", "THUMB_DIFFERENT": "thumb_different",
+    "BACKDROP_MAX_WIDTH": "backdrop_max_width", "COVER_MAX_WIDTH": "cover_max_width", "THUMB_WIDTH": "thumb_width", "THUMB_QUALITY": "thumb_quality", "THUMB_DIFFERENT": "thumb_different",
     "JELLYFIN_URL": "jellyfin_url", "JELLYFIN_USER": "jellyfin_user", "JELLYFIN_PASSWORD": "jellyfin_password",
 }
 
@@ -67,7 +67,7 @@ def load_config():
             cfg[key] = v
     for k in ("port", "rotate_hours", "sync_hours", "min_backdrop_width", "cache_seconds",
               "backdrop_refresh_days", "backdrop_cache_seconds", "cache_max_mb", "backdrop_max_mb",
-              "backdrop_check_hours", "thumb_width", "thumb_quality"):
+              "backdrop_check_hours", "thumb_width", "thumb_quality", "backdrop_max_width", "cover_max_width"):
         if k in cfg:
             cfg[k] = _num(cfg[k])
     for k in ("fallback_to_tmdb", "backdrops_enabled", "backdrop_prefetch", "backdrop_on_demand",
@@ -114,6 +114,8 @@ def load_config():
     cfg.setdefault("thumb_different", True)          # thumbnail = a different picture than the backdrop
     cfg.setdefault("cache_seconds", 900)         # 0 = always revalidate (no-cache)
     cfg.setdefault("min_backdrop_width", 1280)
+    cfg.setdefault("backdrop_max_width", 0)          # 0 = no limit: the best backdrop at any resolution
+    cfg.setdefault("cover_max_width", 0)             # 0 = use IMAGE_SIZE; otherwise the widest cover image to download
     cfg.setdefault("tvdb_api_key", "")
     cfg.setdefault("tvdb_pin", "")               # only needed for subscriber-model keys
     cfg.setdefault("fallback_to_tmdb", True)     # shows: use TMDB if TVDB has no background
@@ -169,6 +171,39 @@ def settings_save():
         tmp = SETTINGS_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(SETTINGS, indent=1))
         os.replace(tmp, SETTINGS_FILE)
+
+OPT_ENV = {k: CFG.get(k) for k in ("backdrop_max_width", "cover_max_width", "thumb_different")}   # defaults from env / config
+OPT_CHOICES = {"backdrop_max_width": (0, 3840, 2560, 1920, 1280), "cover_max_width": (0, 780, 1920, 2560, 100000)}
+
+def apply_options():
+    """Settings-tab choices override the environment values."""
+    o = SETTINGS.get("options") or {}
+    for k, dflt in OPT_ENV.items():
+        CFG[k] = o[k] if k in o else dflt
+
+def options_save(body):
+    o = dict(SETTINGS.get("options") or {})
+    for k, allowed in OPT_CHOICES.items():
+        if k in body:
+            try:
+                v = int(body[k])
+            except (TypeError, ValueError):
+                raise ValueError(f"{k} must be a number")
+            if v not in allowed:
+                raise ValueError(f"{k} must be one of {list(allowed)}")
+            o[k] = v
+    if "thumb_different" in body:
+        o["thumb_different"] = bool(body["thumb_different"])
+    changed = {k: v for k, v in o.items() if CFG.get(k) != v}
+    SETTINGS["options"] = o
+    settings_save()
+    apply_options()
+    return {"options": options_view(), "changed": sorted(changed)}
+
+def options_view():
+    return {k: CFG.get(k) for k in OPT_ENV}
+
+apply_options()
 
 # --------------------------------------------------------------------------- http
 def http_get(url, headers=None, retries=4, data=None, method=None):
@@ -385,7 +420,24 @@ def art_path(it):
 class Transient(Exception):
     """Temporary failure (network/API) - don't blacklist the item."""
 
+def _under_max(cands, key, limit):
+    """Candidates no wider than the limit; if every one is wider, just the narrowest."""
+    if not limit or not cands:
+        return cands
+    under = [c for c in cands if (key(c) or 0) <= limit]
+    return under or [min(cands, key=lambda c: key(c) or 0)]
+
+def tmdb_size(width):
+    """TMDB image size to download for a cover: honours COVER_MAX_WIDTH, otherwise IMAGE_SIZE."""
+    m = CFG.get("cover_max_width") or 0
+    if not m:
+        return CFG["image_size"]
+    if width and width <= m:
+        return "original"
+    return "w1280" if m >= 1280 else "w780"
+
 def _pick_and_download(cands, url_of, lang_of):
+    cands = _under_max(cands, lambda c: c.get("width", 0), CFG.get("cover_max_width") or 0)
     big = [c for c in cands if c.get("width", 0) >= CFG["min_backdrop_width"]] or cands
     # prefer textless (no title/logo burned in), then English, then best score, then widest
     big.sort(key=lambda c: (lang_of(c) is None, lang_of(c) in ("en", "eng"),
@@ -413,7 +465,7 @@ def tmdb_backdrop(it):
     if not backs:
         return None
     return _pick_and_download(
-        backs, lambda b: f"https://image.tmdb.org/t/p/{CFG['image_size']}{b['file_path']}",
+        backs, lambda b: f"https://image.tmdb.org/t/p/{tmdb_size(b.get('width'))}{b['file_path']}",
         lambda b: b.get("iso_639_1"))
 
 # ---- TVDB v4
@@ -899,6 +951,7 @@ def bd_choose(cands, primary=None):
     ok = [c for c in cands if c["width"] and c["height"] and 1.6 <= c["width"] / c["height"] <= 1.9]
     if not ok:
         return None
+    ok = _under_max(ok, lambda c: c["width"], CFG.get("backdrop_max_width") or 0)
     if CFG["backdrop_prefer_textless"]:
         tl = [c for c in ok if not c["lang"] and c["width"] >= 1280]
         if tl:
@@ -1513,7 +1566,8 @@ def settings_view():
     return {"jellyfin": {"url": c["url"], "user": c["user"], "has_password": bool(c["password"]),
                          "configured": bool(c["url"] and c["user"])},
             "lists": SETTINGS.get("jf_lists", []), "env_lists": [l["key"] for l in CFG["lists"]],
-            "base_url": CFG["base_url"], "mdblist": bool(CFG.get("mdblist_api_key"))}
+            "base_url": CFG["base_url"], "mdblist": bool(CFG.get("mdblist_api_key")),
+            "options": options_view(), "choices": OPT_CHOICES, "thumbs_ok": thumbs_ok()}
 
 # ---- covers: pick a list's cover by hand
 def cover_item(listkey, itemkey):
@@ -1532,7 +1586,7 @@ def cover_set(listkey, it, src_id, pin=False):
     if not c["eligible"]:
         raise ValueError("only 16:9 images can be used")
     url = c["url"]
-    size = CFG["image_size"]
+    size = tmdb_size(c.get("width"))
     if size != "original" and "image.tmdb.org/t/p/original/" in url:
         url = url.replace("/t/p/original/", f"/t/p/{size}/")
     try:
@@ -2064,6 +2118,19 @@ async function renderSettings() {
       <label>Password<input type="password" id="s_pass" placeholder="${j.has_password ? "saved - leave empty to keep it" : ""}" autocomplete="new-password"></label>
       <button class="primary" id="s_connect">Connect and save</button> <span id="s_status" style="margin-left:10px;color:var(--dim)">${j.configured ? "Saved." : ""}</span>
     </div>
+    <div class="card wide form"><h3>Image quality</h3>
+      <p>Choose how big the images may be. Changes apply to images downloaded from now on; use the buttons below to apply them to what is already stored.</p>
+      <label>Backdrops: largest width
+        <select id="o_bd">${[[0, "Best available, no limit"], [3840, "Up to 4K (3840 px)"], [2560, "Up to 1440p (2560 px)"], [1920, "Up to 1080p (1920 px)"], [1280, "Up to 720p (1280 px)"]].map(o => `<option value="${o[0]}" ${st.options.backdrop_max_width === o[0] ? "selected" : ""}>${o[1]}</option>`).join("")}</select></label>
+      <label>List covers: largest width
+        <select id="o_cv">${[[0, "Default (1280 px)"], [780, "Small (780 px)"], [1920, "Up to 1080p (1920 px)"], [2560, "Up to 1440p (2560 px)"], [100000, "Original size, no limit"]].map(o => `<option value="${o[0]}" ${st.options.cover_max_width === o[0] ? "selected" : ""}>${o[1]}</option>`).join("")}</select></label>
+      <label style="margin-bottom:4px">Thumbnails</label>
+      <label class="chk" style="display:block"><input type="radio" name="o_th" value="1" ${st.options.thumb_different ? "checked" : ""}> A different picture from the backdrop, so the two look distinct</label>
+      <label class="chk" style="display:block"><input type="radio" name="o_th" value="0" ${st.options.thumb_different ? "" : "checked"}> The same picture as the backdrop, just smaller</label>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px"><button id="o_recheck" ${S.bdOn ? "" : "disabled"}>Apply to stored backdrops (re-check)</button>
+        <button id="o_rebuild" ${S.bdOn && st.thumbs_ok ? "" : "disabled"}>Apply to thumbnails (rebuild)</button></div>
+      <p style="margin:8px 0 0">Hand-picked backdrops and thumbnails are never changed. A backdrop limit uses the best image at or under that width; if every image is wider, the narrowest one is used.</p>
+    </div>
     <div class="card wide"><h3>Lists</h3>
       <p>Tick the lists you want covers for. The <b>cover key</b> is the permanent address <code>${esc(b)}/cover/&lt;key&gt;.jpg</code>. To keep an address you already use, type the same key here.
       ${st.env_lists.length ? `<br>${st.env_lists.length} list(s) come from the <code>LISTS</code> variable and aren't shown here.` : ""}</p>
@@ -2085,6 +2152,17 @@ async function renderSettings() {
     } catch (e) { $("#s_status").textContent = ""; toast(e.message, true); }
     bt.disabled = false;
   };
+  const saveOpts = async () => {
+    try {
+      const r = await api("/api/options", {backdrop_max_width: +$("#o_bd").value, cover_max_width: +$("#o_cv").value,
+        thumb_different: document.querySelector("input[name=o_th]:checked").value === "1"});
+      toast(r.changed.length ? "Saved. Applies to new downloads; use the buttons to update stored images." : "Saved.");
+    } catch (e) { toast(e.message, true); }
+  };
+  $("#o_bd").onchange = $("#o_cv").onchange = saveOpts;
+  document.querySelectorAll("input[name=o_th]").forEach(x => x.onchange = saveOpts);
+  $("#o_recheck").onclick = async () => { try { toast((await api("/api/maint", {action: "recheck_backdrops"})).message); } catch (e) { toast(e.message, true); } };
+  $("#o_rebuild").onclick = async () => { try { toast((await api("/api/maint", {action: "rebuild_thumbs"})).message); } catch (e) { toast(e.message, true); } };
   $("#s_load").onclick = loadJf;
   $("#s_all").onclick = () => { S.jf.forEach(l => { if (!l.missing) l.enabled = true; }); drawJf(); };
   $("#s_none").onclick = () => { S.jf.forEach(l => l.enabled = false); drawJf(); };
@@ -2718,6 +2796,8 @@ class H(BaseHTTPRequestHandler):
                 body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
             if method == "GET" and name == "settings":
                 return self._json(200, settings_view())
+            if method == "POST" and name == "options":
+                return self._json(200, options_save(body))
             if method == "POST" and name == "jf_connect":
                 return self._json(200, jf_connect(body))
             if method == "GET" and name == "jf_discover":

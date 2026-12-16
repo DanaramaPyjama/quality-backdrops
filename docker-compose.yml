@@ -14,6 +14,11 @@ services:
       FANART_API_KEY: your-fanart-key        # optional; adds fanart.tv backdrops to the comparison
       # FANART_CLIENT_KEY: ""                # optional personal fanart.tv key
 
+      # --- Image quality: also in /browse > Settings (that wins over these) ---
+      # BACKDROP_MAX_WIDTH: 0                 # 0 = best available; or 3840, 2560, 1920, 1280
+      # COVER_MAX_WIDTH: 0                    # 0 = IMAGE_SIZE; or 780, 1920, 2560, 100000 (original)
+      # THUMB_DIFFERENT: "true"               # false = thumbnail is the backdrop, made smaller
+
       # --- Public address and admin ----------------------------------------
       BASE_URL: https://covers.example.com   # only used to display links
       ADMIN_TOKEN: change-me                 # required for /browse and the Settings tab; empty = disabled
