@@ -62,7 +62,7 @@ Then in `/browse` > **Settings**:
 
 Every list is shown with a **cover key**, which is its permanent address `/cover/<key>.jpg`. Keys are
 suggested from the list path (`film-watchlist`); to keep an address you already use, type the same key.
-You can also tick a whole collection (for example `Film`): its cover is then a random item from every list inside it, so you get one URL for the collection as well as one per list. Next Up and Upcoming (the home-screen rows that aren't visible in AIOMetadata's own UI) are offered too.
+You can also tick a whole collection (for example `Film`): its cover is then a random item from the lists you have ticked inside it (lists you did not tick are not included), so you get one URL for the collection as well as one per list. Next Up and Upcoming (the home-screen rows that aren't visible in AIOMetadata's own UI) are offered too.
 Only libraries visible to the user are listed.
 
 Notes:
@@ -119,7 +119,7 @@ Environment variables override the file.
 | `LISTS` | empty | MDBList lists, `key=username/slug`, one per line. Optional |
 | `BASE_URL` | `http://localhost:8099` | Public address, used only to display links |
 | `ROTATE_HOURS` | 48 | How often each cover changes |
-| `SYNC_HOURS` | 0 | `0` re-reads a list from MDBList only when its cover is about to rotate (one API call per list per rotation). Set e.g. `24` to also sync on a fixed schedule |
+| `SYNC_HOURS` | 0 | `0` re-reads a list from its source only when its cover is about to rotate (one API call per list per rotation). Set e.g. `24` to also sync on a fixed schedule |
 | `IMAGE_SIZE` | `w1280` | Cover size from TMDB: `w780`, `w1280` or `original` |
 | `MIN_BACKDROP_WIDTH` | 1280 | Prefer cover art at least this wide |
 | `CACHE_MAX_MB` | 0 | Size limit for the cover image cache. When exceeded, the oldest images that are not a list's current cover are deleted (they're simply downloaded again if needed). `0` = unlimited |
@@ -300,7 +300,7 @@ Everything you'd otherwise do with URLs or the terminal:
 - **Get new covers** for every list now, optionally purging the cover cache first so images are
   downloaded again, and optionally including covers you chose to keep.
 - **Purge cover cache** deletes cached images that no list is showing right now.
-- **Re-read lists** from MDBList.
+- **Re-read lists** from AIOMetadata or MDBList.
 - **Re-check all backdrops** for better images (hand picks are kept).
 - **Rebuild thumbnails** (hand-picked ones are kept).
 - **Purge and re-download all backdrops** starts from scratch. It asks you to confirm first, and titles
@@ -313,7 +313,7 @@ The tab also shows disk use for the cover cache, backdrops and thumbnails, again
 | I want to change... | Setting |
 |---|---|
 | How often each list's cover changes | `ROTATE_HOURS` |
-| How often a list's contents are re-read from MDBList | `SYNC_HOURS` (`0` = only when it rotates) |
+| How often a list's contents are re-read from its source | `SYNC_HOURS` (`0` = only when it rotates) |
 | How often backdrops are re-checked for better art | `BACKDROP_REFRESH_DAYS` (and `BACKDROP_CHECK_HOURS` for how often the worker looks) |
 | Disk used by cover images | `CACHE_MAX_MB` |
 | Disk used by backdrops and thumbnails | `BACKDROP_MAX_MB` |

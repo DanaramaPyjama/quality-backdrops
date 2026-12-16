@@ -1383,15 +1383,26 @@ def _jf_item(i, kind):
             it["tvdb"] = _tvdb_by_name(it["title"], it["year"])
     return it
 
-def _jf_raw_tree(node_id, depth=0):
-    """Children of a list. For a collection that holds other lists, the items of every list inside it."""
-    out = []
-    for k in jf_children(node_id, JF_FIELDS):
-        if k.get("Type") in JF_FOLDERS:
-            if depth < 3:
-                out += _jf_raw_tree(k["Id"], depth + 1)
-        else:
-            out.append(k)
+def _jf_enabled_paths():
+    return [str(l.get("path") or "").strip("/").lower() for l in SETTINGS.get("jf_lists", []) if l.get("enabled")]
+
+def _jf_is_enabled(path, enabled):
+    p = path.strip("/").lower()
+    return any(e == p or e.endswith("/" + p) or p.endswith("/" + e) for e in enabled)
+
+def _jf_raw_tree(node_id, path="", depth=0, enabled=None):
+    """Children of a list. A collection that holds other lists gives only the items of the lists you enabled
+    inside it (never items sitting directly in the collection)."""
+    kids = jf_children(node_id, JF_FIELDS)
+    folders = [k for k in kids if k.get("Type") in JF_FOLDERS]
+    if not folders:
+        return kids
+    enabled = _jf_enabled_paths() if enabled is None else enabled
+    out = [k for k in kids if k.get("Type") not in JF_FOLDERS] if depth > 0 and _jf_is_enabled(path, enabled) else []
+    for k in folders:
+        cp = (path + "/" + str(k.get("Name") or "")).strip("/")
+        if depth < 3 and (_jf_is_enabled(cp, enabled) or any(e.startswith(cp.lower() + "/") or ("/" + cp.lower() + "/") in e for e in enabled)):
+            out += _jf_raw_tree(k["Id"], cp, depth + 1, enabled)
     return out
 
 def jf_items(path):
@@ -1399,7 +1410,7 @@ def jf_items(path):
     if path in JF_FEEDS:
         raw = jf_get(JF_FEEDS[path][0], {"userId": jf_uid(), "Limit": 100, "Fields": JF_FIELDS}).get("Items", [])
     else:
-        raw = _jf_raw_tree(jf_node(path)["Id"])
+        raw = _jf_raw_tree(jf_node(path)["Id"], path.strip("/"))
     sids = sorted({i["SeriesId"] for i in raw if i.get("Type") == "Episode" and i.get("SeriesId")})
     series = {}
     for n in range(0, len(sids), 50):
@@ -2020,7 +2031,7 @@ async function renderMaint() {
       <button class="primary" data-act="rotate_all">Get new covers</button></div>
     <div class="act"><div class="txt"><b>Purge cover cache</b><small>Deletes cached cover images that no list is currently showing. Nothing visible changes; images are downloaded again when needed.</small></div>
       <button data-act="purge_art">Purge cache</button></div>
-    <div class="act"><div class="txt"><b>Re-read lists from MDBList</b><small>Fetches every list again so new additions and removals show up.</small></div>
+    <div class="act"><div class="txt"><b>Re-read all lists</b><small>Fetches every list again from AIOMetadata (or MDBList) so new additions and removals show up. Run this after changing which lists are ticked in Settings.</small></div>
       <button data-act="sync_lists">Re-read lists</button></div>
     <div class="act"><div class="txt"><b>Re-check all backdrops</b><small>Looks again for a better image for every title. Only downloads when something better turns up. Your hand picks are kept.</small></div>
       <button data-act="recheck_backdrops" ${S.bdOn ? "" : "disabled"}>Re-check</button></div>
