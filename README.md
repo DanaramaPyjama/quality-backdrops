@@ -125,7 +125,7 @@ Environment variables override the file.
 | `MIN_BACKDROP_WIDTH` | 1280 | Prefer cover art at least this wide |
 | `CACHE_MAX_MB` | 0 | Size limit for the cover image cache. When exceeded, the oldest images that are not a list's current cover are deleted (they're simply downloaded again if needed). `0` = unlimited |
 | `BACKDROP_MAX_WIDTH` | 0 | Largest backdrop to download, in pixels wide: `3840`, `2560`, `1920` or `1280`. `0` = the best available at any size. The best image at or under the limit is used; if every image is wider, the narrowest one is. Also in the Settings tab |
-| `COVER_MAX_WIDTH` | 0 | Largest list-cover image: `780`, `1920`, `2560`, or `100000` for original size. `0` = use `IMAGE_SIZE`. Also in the Settings tab |
+| `COVER_MAX_WIDTH` | from `IMAGE_SIZE` (1280) | Largest cover image, in pixels wide: `3840`, `2560`, `1920` or `1280`. `0` = original size. Also in the Settings tab |
 | `FALLBACK_TO_TMDB` | true | Shows: use TMDB if TVDB has no background |
 | `CACHE_SECONDS` | 900 | How long browsers and apps may cache a cover. `0` makes them always check with the server first; the image is only re-sent when the pick has changed |
 | `ADMIN_TOKEN` | empty | Enables `/browse` management, `/rotate` and `/backdrops/run`. Empty means disabled |
@@ -306,7 +306,7 @@ currently being processed. It also shows the result of the last run and when the
 #### Image quality
 
 In **Settings > Image quality** you can choose the largest backdrop width (no limit, 4K, 1440p, 1080p or 720p),
-the largest list-cover size, and whether a thumbnail is a *different* picture from the backdrop or the *same*
+the largest cover width (the same choices), and whether a thumbnail is a *different* picture from the backdrop or the *same*
 picture made smaller. Choices are saved in the data volume and override the environment variables. They apply
 to images downloaded from then on; the buttons on that card re-check stored backdrops or rebuild thumbnails to
 apply them to what you already have. Hand-picked images are never changed.

@@ -16,7 +16,7 @@ services:
 
       # --- Image quality: also in /browse > Settings (that wins over these) ---
       # BACKDROP_MAX_WIDTH: 0                 # 0 = best available; or 3840, 2560, 1920, 1280
-      # COVER_MAX_WIDTH: 0                    # 0 = IMAGE_SIZE; or 780, 1920, 2560, 100000 (original)
+      # COVER_MAX_WIDTH: 1280                 # covers: 0 = original; or 3840, 2560, 1920, 1280
       # THUMB_DIFFERENT: "true"               # false = thumbnail is the backdrop, made smaller
 
       # --- Public address and admin ----------------------------------------

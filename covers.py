@@ -115,7 +115,8 @@ def load_config():
     cfg.setdefault("cache_seconds", 900)         # 0 = always revalidate (no-cache)
     cfg.setdefault("min_backdrop_width", 1280)
     cfg.setdefault("backdrop_max_width", 0)          # 0 = no limit: the best backdrop at any resolution
-    cfg.setdefault("cover_max_width", 0)             # 0 = use IMAGE_SIZE; otherwise the widest cover image to download
+    if "cover_max_width" not in cfg:                 # default follows the older IMAGE_SIZE setting
+        cfg["cover_max_width"] = {"w780": 780, "w1280": 1280}.get(str(cfg["image_size"]), 0)
     cfg.setdefault("tvdb_api_key", "")
     cfg.setdefault("tvdb_pin", "")               # only needed for subscriber-model keys
     cfg.setdefault("fallback_to_tmdb", True)     # shows: use TMDB if TVDB has no background
@@ -173,7 +174,8 @@ def settings_save():
         os.replace(tmp, SETTINGS_FILE)
 
 OPT_ENV = {k: CFG.get(k) for k in ("backdrop_max_width", "cover_max_width", "thumb_different")}   # defaults from env / config
-OPT_CHOICES = {"backdrop_max_width": (0, 3840, 2560, 1920, 1280), "cover_max_width": (0, 780, 1920, 2560, 100000)}
+WIDTH_CHOICES = (0, 3840, 2560, 1920, 1280)        # 0 = no limit
+OPT_CHOICES = {"backdrop_max_width": WIDTH_CHOICES, "cover_max_width": WIDTH_CHOICES}
 
 def apply_options():
     """Settings-tab choices override the environment values."""
@@ -428,16 +430,15 @@ def _under_max(cands, key, limit):
     return under or [min(cands, key=lambda c: key(c) or 0)]
 
 def tmdb_size(width):
-    """TMDB image size to download for a cover: honours COVER_MAX_WIDTH, otherwise IMAGE_SIZE."""
+    """TMDB image size to download for a cover, from COVER_MAX_WIDTH (0 = original)."""
     m = CFG.get("cover_max_width") or 0
-    if not m:
-        return CFG["image_size"]
-    if width and width <= m:
+    if not m or (width and width <= m):
         return "original"
     return "w1280" if m >= 1280 else "w780"
 
-def _pick_and_download(cands, url_of, lang_of):
-    cands = _under_max(cands, lambda c: c.get("width", 0), CFG.get("cover_max_width") or 0)
+def _pick_and_download(cands, url_of, lang_of, resizable=False):
+    if not resizable:        # TMDB can scale an image down for us; other sources can't, so choose one that fits
+        cands = _under_max(cands, lambda c: c.get("width", 0), CFG.get("cover_max_width") or 0)
     big = [c for c in cands if c.get("width", 0) >= CFG["min_backdrop_width"]] or cands
     # prefer textless (no title/logo burned in), then English, then best score, then widest
     big.sort(key=lambda c: (lang_of(c) is None, lang_of(c) in ("en", "eng"),
@@ -466,7 +467,7 @@ def tmdb_backdrop(it):
         return None
     return _pick_and_download(
         backs, lambda b: f"https://image.tmdb.org/t/p/{tmdb_size(b.get('width'))}{b['file_path']}",
-        lambda b: b.get("iso_639_1"))
+        lambda b: b.get("iso_639_1"), resizable=True)
 
 # ---- TVDB v4
 TVDB_API = "https://api4.thetvdb.com/v4"
@@ -2105,6 +2106,11 @@ function setTab(t) {
 }
 $("#tabB").onclick = () => setTab("b"); $("#tabC").onclick = () => setTab("c"); $("#tabM").onclick = () => setTab("m"); $("#tabS").onclick = () => setTab("s");
 
+const WIDTHS = [[0, "No limit (best available)"], [3840, "Up to 4K (3840 px)"], [2560, "Up to 1440p (2560 px)"], [1920, "Up to 1080p (1920 px)"], [1280, "Up to 720p (1280 px)"]];
+function wopts(cur) {
+  const list = WIDTHS.some(w => w[0] === cur) ? WIDTHS : WIDTHS.concat([[cur, `Custom (${cur} px)`]]);
+  return list.map(o => `<option value="${o[0]}" ${cur === o[0] ? "selected" : ""}>${o[1]}</option>`).join("");
+}
 async function renderSettings() {
   $("#count").textContent = "";
   let st;
@@ -2121,9 +2127,9 @@ async function renderSettings() {
     <div class="card wide form"><h3>Image quality</h3>
       <p>Choose how big the images may be. Changes apply to images downloaded from now on; use the buttons below to apply them to what is already stored.</p>
       <label>Backdrops: largest width
-        <select id="o_bd">${[[0, "Best available, no limit"], [3840, "Up to 4K (3840 px)"], [2560, "Up to 1440p (2560 px)"], [1920, "Up to 1080p (1920 px)"], [1280, "Up to 720p (1280 px)"]].map(o => `<option value="${o[0]}" ${st.options.backdrop_max_width === o[0] ? "selected" : ""}>${o[1]}</option>`).join("")}</select></label>
-      <label>List covers: largest width
-        <select id="o_cv">${[[0, "Default (1280 px)"], [780, "Small (780 px)"], [1920, "Up to 1080p (1920 px)"], [2560, "Up to 1440p (2560 px)"], [100000, "Original size, no limit"]].map(o => `<option value="${o[0]}" ${st.options.cover_max_width === o[0] ? "selected" : ""}>${o[1]}</option>`).join("")}</select></label>
+        <select id="o_bd">${wopts(st.options.backdrop_max_width)}</select></label>
+      <label>Covers: largest width
+        <select id="o_cv">${wopts(st.options.cover_max_width)}</select></label>
       <label style="margin-bottom:4px">Thumbnails</label>
       <label class="chk" style="display:block"><input type="radio" name="o_th" value="1" ${st.options.thumb_different ? "checked" : ""}> A different picture from the backdrop, so the two look distinct</label>
       <label class="chk" style="display:block"><input type="radio" name="o_th" value="0" ${st.options.thumb_different ? "" : "checked"}> The same picture as the backdrop, just smaller</label>
@@ -2140,7 +2146,7 @@ async function renderSettings() {
     </div>
     <div class="card wide"><h3>URL patterns</h3>
       <p>Use these in other apps. <code>{type}</code> is <code>movie</code> or <code>series</code>. ${b === location.origin ? "Set <code>BASE_URL</code> so these use your public address." : ""}</p>
-      ${[["Backdrop", `${b}/backdrop/{tmdb_id}?type={type}`], ["Thumbnail", `${b}/thumb/{tmdb_id}?type={type}`], ["List cover", `${b}/cover/<key>.jpg`]].map(r => `<div class="pat"><b>${r[0]}</b><code>${esc(r[1])}</code><button class="copybtn" data-copy="${esc(r[1])}">Copy</button></div>`).join("")}
+      ${[["Backdrop", `${b}/backdrop/{tmdb_id}?type={type}`], ["Thumbnail", `${b}/thumb/{tmdb_id}?type={type}`], ["Cover", `${b}/cover/<key>.jpg`]].map(r => `<div class="pat"><b>${r[0]}</b><code>${esc(r[1])}</code><button class="copybtn" data-copy="${esc(r[1])}">Copy</button></div>`).join("")}
       <p style="margin-top:8px">For one title, open it on the Backdrops tab: its window has the exact backdrop and thumbnail URLs to copy.</p>
     </div>`;
   document.querySelectorAll("#swrap [data-copy]").forEach(x => x.onclick = () => copyText(x.dataset.copy));
