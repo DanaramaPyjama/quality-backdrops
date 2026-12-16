@@ -180,6 +180,9 @@ OPT_CHOICES = {"backdrop_max_width": WIDTH_CHOICES, "cover_max_width": WIDTH_CHO
 def apply_options():
     """Settings-tab choices override the environment values."""
     o = SETTINGS.get("options") or {}
+    for k in ("backdrop_max_width", "cover_max_width"):      # an earlier build stored "no limit" as 100000
+        if isinstance(o.get(k), int) and o[k] >= 100000:
+            o[k] = 0
     for k, dflt in OPT_ENV.items():
         CFG[k] = o[k] if k in o else dflt
 
