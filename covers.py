@@ -46,6 +46,7 @@ ENV_MAP = {
     "CACHE_MAX_MB": "cache_max_mb", "BACKDROP_MAX_MB": "backdrop_max_mb",
     "BACKDROP_CHECK_HOURS": "backdrop_check_hours", "THUMBS_ENABLED": "thumbs_enabled",
     "THUMB_WIDTH": "thumb_width", "THUMB_QUALITY": "thumb_quality", "THUMB_DIFFERENT": "thumb_different",
+    "JELLYFIN_URL": "jellyfin_url", "JELLYFIN_USER": "jellyfin_user", "JELLYFIN_PASSWORD": "jellyfin_password",
 }
 
 def _num(v):
@@ -116,10 +117,11 @@ def load_config():
     cfg.setdefault("tvdb_api_key", "")
     cfg.setdefault("tvdb_pin", "")               # only needed for subscriber-model keys
     cfg.setdefault("fallback_to_tmdb", True)     # shows: use TMDB if TVDB has no background
-    missing = [k for k in ("mdblist_api_key", "tmdb_api_key") if not cfg.get(k)]
-    if missing or not cfg.get("lists"):
-        sys.exit("Missing configuration: need MDBLIST_API_KEY, TMDB_API_KEY and at least one list "
-                 "(LISTS env var or config.json). See README.")
+    cfg.setdefault("lists", [])                  # optional: lists can also be added from /browse > Settings
+    cfg.setdefault("mdblist_api_key", "")        # only needed for lists whose source is an MDBList list
+    if not cfg.get("tmdb_api_key"):
+        sys.exit("Missing configuration: need TMDB_API_KEY. Lists are added from /browse > Settings "
+                 "(AIOMetadata/Jellyfin) or with the LISTS variable. See README.")
     return cfg
 
 CFG = load_config()
@@ -149,6 +151,24 @@ def save_state():
     with open(tmp, "w") as f:
         json.dump(STATE, f, indent=1)
     os.replace(tmp, STATE_FILE)
+
+# --------------------------------------------------------------------------- settings (edited from /browse)
+SETTINGS_FILE = DATA / "settings.json"
+SETTINGS_LOCK = threading.RLock()
+
+def _settings_load():
+    try:
+        return json.loads(SETTINGS_FILE.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+SETTINGS = _settings_load()      # {"jellyfin": {url, user, password}, "jf_lists": [{path, key, enabled}]}
+
+def settings_save():
+    with SETTINGS_LOCK:
+        tmp = SETTINGS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(SETTINGS, indent=1))
+        os.replace(tmp, SETTINGS_FILE)
 
 # --------------------------------------------------------------------------- http
 def http_get(url, headers=None, retries=4, data=None, method=None):
@@ -240,7 +260,12 @@ def _extract_feed(data):
             out.append(it)
     return out
 
+def _need_mdblist():
+    if not CFG.get("mdblist_api_key"):
+        raise RuntimeError("MDBLIST_API_KEY is not set (needed for MDBList lists)")
+
 def mdblist_feed_raw(spec):
+    _need_mdblist()
     path, _, extra = spec.strip("/").partition("?")
     if path not in FEEDS:
         raise RuntimeError(f"unknown MDBList feed '@{path}' - use one of: " + ", ".join("@" + f for f in sorted(FEEDS)))
@@ -281,6 +306,7 @@ def probe_feeds():
 
 def mdblist_items(source):
     """source: 'username/list-slug' or a numeric list id. Returns normalised items."""
+    _need_mdblist()
     if source.startswith("@"):
         return mdblist_feed(source[1:])
     path = source.strip("/")
@@ -491,7 +517,11 @@ def fetch_art(it):
 
 # --------------------------------------------------------------------------- lists
 def list_defs():
-    return {l["key"]: l for l in CFG["lists"]}
+    out = {l["key"]: l for l in CFG["lists"]}                    # LISTS env / config.json win on a clash
+    for l in SETTINGS.get("jf_lists", []):
+        if l.get("enabled") and l["key"] not in out:
+            out[l["key"]] = {"key": l["key"], "source": "jellyfin:" + l["path"]}
+    return out
 
 def load_items(key):
     try:
@@ -502,7 +532,7 @@ def load_items(key):
 def sync_list(key):
     src = list_defs()[key]["source"]
     log.info("syncing %s (%s)", key, src)
-    items = mdblist_items(src)
+    items = jf_items(src[len("jellyfin:"):]) if src.startswith("jellyfin:") else mdblist_items(src)
     if not items:
         log.warning("%s returned 0 items - keeping previous copy", key)
         return
@@ -1078,6 +1108,8 @@ def bd_item_by_key(k):
 def bd_row(it, e, lists=None):
     e = e or {}
     return {"key": ikey(it), "type": it["type"], "title": it.get("title"), "year": it.get("year"),
+            "tmdb": it.get("tmdb") or e.get("tmdb"), "tvdb": it.get("tvdb") or e.get("tvdb"),
+            "imdb": it.get("imdb") or e.get("imdb"),
             "lists": lists if lists is not None else [], "width": e.get("width") if e.get("file") else None,
             "height": e.get("height"), "source": e.get("source"), "bytes": e.get("bytes"),
             "pinned": bool(e.get("pin")), "ver": hashlib.sha1(str(e.get("src_id")).encode()).hexdigest()[:8],
@@ -1123,7 +1155,10 @@ def bd_candidates_view(it, refresh=False):
     rows.sort(key=lambda c: (c["eligible"], _tier(c["width"] or 0), (c["width"] or 0) * (c["height"] or 0),
                              c.get("bytes") or 0), reverse=True)
     th = e.get("th") or {}
-    return {"title": it.get("title"), "current": e.get("src_id"), "pinned": bool(e.get("pin")),
+    return {"title": it.get("title"), "type": it["type"],
+            "ids": {"tmdb": it.get("tmdb") or e.get("tmdb"), "tvdb": it.get("tvdb") or e.get("tvdb"),
+                    "imdb": it.get("imdb") or e.get("imdb")},
+            "current": e.get("src_id"), "pinned": bool(e.get("pin")),
             "auto": r["auto"], "errors": r["errors"], "candidates": rows,
             "thumbs": thumbs_ok(), "thumb_current": th.get("src_id"),
             "thumb_size": f'{th.get("width")}x{th.get("height")}' if th.get("width") else None,
@@ -1177,6 +1212,278 @@ def bd_unpin(it):
             _bd_store(key, e)
     CAND_CACHE.pop(key, None)
     return bd_fetch(it, force=True)
+
+# ---- Jellyfin / AIOMetadata as a list source. Everything is read-only.
+KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+JF = {"token": None, "uid": None, "user": None, "hidden": set(), "sig": None}
+JF_LOCK = threading.RLock()
+JF_FOLDERS = {"BoxSet", "Folder", "CollectionFolder", "UserView", "Playlist"}
+JF_FEEDS = {"@nextup": ("/Shows/NextUp", "Next Up"), "@upcoming": ("/Shows/Upcoming", "Upcoming")}
+JF_FIELDS = "ProviderIds,ProductionYear"
+JF_NAMES_FILE = DATA / "jf_names.json"
+
+def _jn(x):
+    return str(x or "").replace("-", "").lower()
+
+def jf_conf():
+    s = SETTINGS.get("jellyfin") or {}
+    return {"url": (s.get("url") or CFG.get("jellyfin_url") or "").strip().rstrip("/"),
+            "user": s.get("user") or CFG.get("jellyfin_user") or "",
+            "password": s.get("password") or CFG.get("jellyfin_password") or ""}
+
+def _jf_headers(conf, token=None):
+    dev = hashlib.sha1((conf["url"] + conf["user"]).encode()).hexdigest()[:16]
+    auth = f'MediaBrowser Client="cover-rotator", Device="cover-rotator", DeviceId="{dev}", Version="1.0"'
+    if token:
+        auth += f', Token="{token}"'
+    return {"Authorization": auth, "X-Emby-Authorization": auth, "Accept": "application/json"}
+
+def jf_login(conf=None):
+    conf = conf or jf_conf()
+    if not conf["url"] or not conf["user"]:
+        raise Transient("AIOMetadata (Jellyfin) is not configured - open /browse > Settings")
+    h = _jf_headers(conf)
+    h["Content-Type"] = "application/json"
+    with JF_LOCK:
+        try:
+            r = json.loads(http_get(conf["url"] + "/Users/AuthenticateByName", h, retries=2,
+                                    data=json.dumps({"Username": conf["user"], "Pw": conf["password"]}).encode(),
+                                    method="POST"))
+        except urllib.error.HTTPError as e:
+            raise Transient("Jellyfin login failed: " + ("wrong username or password" if e.code == 401
+                                                         else f"HTTP {e.code} (is the URL right?)")) from None
+        except (RuntimeError, ValueError) as e:
+            raise Transient(f"cannot reach {conf['url']}: {e}") from None
+        if not r.get("AccessToken") or not (r.get("User") or {}).get("Id"):
+            raise Transient("Jellyfin login returned no access token")
+        u = r["User"]
+        JF.update(token=r["AccessToken"], uid=u["Id"], user=u.get("Name"),
+                  hidden={_jn(x) for x in (u.get("Configuration") or {}).get("MyMediaExcludes", [])},
+                  sig=(conf["url"], conf["user"], conf["password"]))
+    try:
+        info = json.loads(http_get(conf["url"] + "/System/Info/Public", retries=1))
+    except Exception:
+        info = {}
+    return {"server": info.get("ServerName"), "user": JF["user"], "version": info.get("Version")}
+
+def jf_get(path, params=None):
+    conf = jf_conf()
+    if not JF["token"] or JF["sig"] != (conf["url"], conf["user"], conf["password"]):
+        jf_login(conf)
+    url = conf["url"] + path + (("?" + urllib.parse.urlencode(params)) if params else "")
+    for attempt in (0, 1):
+        try:
+            return json.loads(http_get(url, _jf_headers(conf, JF["token"]), retries=2))
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and attempt == 0:
+                jf_login(conf)
+                continue
+            raise Transient(f"Jellyfin returned HTTP {e.code} for {path}") from None
+        except (RuntimeError, ValueError) as e:
+            raise Transient(f"Jellyfin request {path} failed: {e}") from None
+
+def jf_uid():
+    conf = jf_conf()
+    if not JF["token"] or JF["sig"] != (conf["url"], conf["user"], conf["password"]):
+        jf_login(conf)
+    return JF["uid"]
+
+def jf_children(parent, fields="", limit=0):
+    """Every child of a library or collection. The server's TotalRecordCount is only a hint, so a short page ends it."""
+    out = []
+    while len(out) < 5000:
+        want = 100 if not limit else min(100, limit - len(out))
+        if want <= 0:
+            break
+        r = jf_get("/Items", {"ParentId": parent, "userId": jf_uid(), "Fields": fields, "StartIndex": len(out),
+                              "Limit": want, "SortBy": "SortName", "SortOrder": "Ascending"})
+        page = r if isinstance(r, list) else r.get("Items", [])
+        out += page
+        if len(page) < want:
+            break
+    return out
+
+def jf_views():
+    r = jf_get("/UserViews", {"userId": jf_uid(), "includeHidden": "false"})
+    return [v for v in r.get("Items", []) if _jn(v.get("Id")) not in JF["hidden"]]
+
+def jf_discover():
+    """Every list reachable from the libraries you can see, plus Next Up and Upcoming."""
+    out = [{"path": p, "name": n, "rel": p, "depth": 0, "feed": True} for p, (_, n) in JF_FEEDS.items()]
+
+    def walk(node, prefix, rel, depth):
+        for k in jf_children(node["Id"], limit=300):
+            if k.get("Type") in JF_FOLDERS and k.get("Name"):
+                r = f"{rel}/{k['Name']}" if rel else k["Name"]
+                out.append({"path": f"{prefix}/{k['Name']}", "name": k["Name"], "rel": r, "depth": depth})
+                if depth < 3:
+                    walk(k, f"{prefix}/{k['Name']}", r, depth + 1)
+    for v in jf_views():
+        walk(v, v["Name"], "", 1)
+    return out
+
+def jf_node(path):
+    """Resolve 'Library/Collection/List' (or without the library name) to a Jellyfin item."""
+    parts = [x for x in path.split("/") if x]
+    for v in jf_views():
+        tries = ([parts[1:]] if parts and parts[0].lower() == v["Name"].lower() else []) + [parts]
+        for names in tries:
+            node = v
+            for nm in names:
+                node = next((k for k in jf_children(node["Id"], limit=300)
+                             if k.get("Type") in JF_FOLDERS and (k.get("Name") or "").lower() == nm.lower()), None)
+                if node is None:
+                    break
+            if node is not None and names:
+                return node
+    raise RuntimeError(f"list '{path}' was not found in Jellyfin")
+
+def _names_load():
+    try:
+        return json.loads(JF_NAMES_FILE.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+JF_NAMES = _names_load()
+
+def _tvdb_by_name(name, year):
+    """Anime often arrive with only MAL/AniList ids: find the TVDB series by title (logged, remembered)."""
+    key = f"{name.lower()}|{year or ''}"
+    if key in JF_NAMES:
+        return JF_NAMES[key]["tvdb"]
+    if not CFG.get("tvdb_api_key"):
+        return None
+    res = []
+    for params in ([{"query": name, "type": "series", "year": year}] if year else []) + [{"query": name, "type": "series"}]:
+        try:
+            res = [r for r in (tvdb_get("/search", params).get("data") or []) if r.get("tvdb_id")]
+        except Exception as e:
+            log.warning("TVDB name search for '%s' failed: %s", name, e)
+            return None
+        if res:
+            break
+    if not res:
+        log.warning("jellyfin: '%s' has no TMDB/TVDB id and no TVDB match by name - skipped", name)
+        return None
+    pick = next((r for r in res if (r.get("name") or "").lower() == name.lower()), res[0])
+    JF_NAMES[key] = {"tvdb": int(pick["tvdb_id"]), "name": pick.get("name")}
+    tmp = JF_NAMES_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(JF_NAMES, indent=1))
+    os.replace(tmp, JF_NAMES_FILE)
+    log.info("jellyfin: '%s' (%s) has no TMDB/TVDB id - matched TVDB '%s' (%s) by name", name, year or "?",
+             pick.get("name"), pick["tvdb_id"])
+    return int(pick["tvdb_id"])
+
+def _jf_item(i, kind):
+    lp = {k.lower(): v for k, v in (i.get("ProviderIds") or {}).items()}
+    it = {"type": "movie" if kind == "Movie" else "show", "tmdb": _to_int(lp.get("tmdb")), "imdb": lp.get("imdb") or None,
+          "title": i.get("Name") or "?", "year": i.get("ProductionYear")}
+    if kind == "Series":
+        it["tvdb"] = _to_int(lp.get("tvdb"))               # movies: TMDB only (Jellyfin's movie TVDB ids are unreliable)
+        if not (it["tvdb"] or it["tmdb"] or it["imdb"]):
+            it["tvdb"] = _tvdb_by_name(it["title"], it["year"])
+    return it
+
+def jf_items(path):
+    """Items of a Jellyfin list as the rotator's normalised items. Episodes (Next Up / Upcoming) become their show."""
+    if path in JF_FEEDS:
+        raw = jf_get(JF_FEEDS[path][0], {"userId": jf_uid(), "Limit": 100, "Fields": JF_FIELDS}).get("Items", [])
+    else:
+        raw = jf_children(jf_node(path)["Id"], JF_FIELDS)
+    sids = sorted({i["SeriesId"] for i in raw if i.get("Type") == "Episode" and i.get("SeriesId")})
+    series = {}
+    for n in range(0, len(sids), 50):
+        for sr in jf_get("/Items", {"userId": jf_uid(), "Ids": ",".join(sids[n:n + 50]), "Fields": JF_FIELDS}).get("Items", []):
+            series[_jn(sr.get("Id"))] = sr
+    out, seen = [], set()
+    for i in raw:
+        kind = i.get("Type")
+        if kind == "Episode":
+            i, kind = series.get(_jn(i.get("SeriesId"))), "Series"
+            if not i:
+                continue
+        if kind not in ("Movie", "Series"):
+            continue
+        it = _jf_item(i, kind)
+        k = ikey(it)
+        if k not in seen and not k.endswith(":None"):
+            seen.add(k)
+            out.append(it)
+    return out
+
+def _slug(t):
+    return re.sub(r"[^a-z0-9]+", "-", t.lower()).strip("-") or "list"
+
+def jf_connect(body):
+    cur = SETTINGS.get("jellyfin") or {}
+    conf = {"url": str(body.get("url") or "").strip().rstrip("/"), "user": str(body.get("user") or "").strip(),
+            "password": body.get("password") or cur.get("password") or CFG.get("jellyfin_password") or ""}
+    if not conf["url"].startswith(("http://", "https://")):
+        raise ValueError("the URL must start with http:// or https://")
+    if not conf["user"]:
+        raise ValueError("a username is required")
+    info = jf_login(conf)
+    SETTINGS["jellyfin"] = conf
+    settings_save()
+    return info
+
+def jf_discover_view():
+    nodes = jf_discover()
+    saved = {l["path"]: l for l in SETTINGS.get("jf_lists", [])}
+    taken = {l["key"] for l in CFG["lists"]} | {l["key"] for l in saved.values()}
+    out = []
+    for n in nodes:
+        sv = saved.get(n["path"])
+        if sv:
+            key = sv["key"]
+        else:
+            key, base, c = _slug(n["rel"]), _slug(n["rel"]), 2
+            while key in taken:
+                key, c = f"{base}-{c}", c + 1
+            taken.add(key)
+        out.append(dict(n, key=key, enabled=bool(sv and sv.get("enabled")), saved=bool(sv)))
+    present = {n["path"] for n in nodes}
+    out += [{"path": pth, "name": pth, "rel": pth, "depth": 0, "key": sv["key"], "enabled": bool(sv.get("enabled")),
+             "saved": True, "missing": True} for pth, sv in saved.items() if pth not in present]
+    return {"lists": out}
+
+def _rotate_many(keys):
+    for k in keys:
+        try:
+            sync_list(k)
+            rotate(k)
+        except Exception as ex:
+            log.error("[%s] first sync failed: %s", k, ex)
+
+def jf_save_lists(body):
+    env_keys = {l["key"] for l in CFG["lists"]}
+    new, used = [], set()
+    for l in body.get("lists") or []:
+        path, key, en = str(l.get("path") or "").strip(), str(l.get("key") or "").strip().lower(), bool(l.get("enabled"))
+        if not path or (not key and not en):
+            continue
+        if not KEY_RE.match(key):
+            raise ValueError(f"'{key or '(empty)'}' is not a valid key - use lowercase letters, digits, - and _")
+        if en:
+            if key in env_keys:
+                raise ValueError(f"the key '{key}' is already used by the LISTS variable")
+            if key in used:
+                raise ValueError(f"the key '{key}' is used twice")
+            used.add(key)
+        new.append({"path": path, "key": key, "enabled": en})
+    before = {l["key"] for l in SETTINGS.get("jf_lists", []) if l.get("enabled")}
+    SETTINGS["jf_lists"] = new
+    settings_save()
+    added = sorted(used - before)
+    if added:
+        threading.Thread(target=_rotate_many, args=(added,), daemon=True).start()
+    return {"saved": len(new), "enabled": len(used), "started": added}
+
+def settings_view():
+    c = jf_conf()
+    return {"jellyfin": {"url": c["url"], "user": c["user"], "has_password": bool(c["password"]),
+                         "configured": bool(c["url"] and c["user"])},
+            "lists": SETTINGS.get("jf_lists", []), "env_lists": [l["key"] for l in CFG["lists"]],
+            "base_url": CFG["base_url"], "mdblist": bool(CFG.get("mdblist_api_key"))}
 
 # ---- covers: pick a list's cover by hand
 def cover_item(listkey, itemkey):
@@ -1479,6 +1786,18 @@ button.th2{border-color:#b48cf5;color:#d5bcff}
 .act{display:flex;gap:14px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px;flex-wrap:wrap}
 .act .txt{flex:1;min-width:240px}.act b{display:block}.act small{color:var(--dim)}
 .act.danger{border-color:#5a2f2f}button.danger{border-color:var(--bad);color:var(--bad)}
+#swrap{padding:16px;max-width:1000px}
+.form label{display:block;margin:0 0 10px;color:var(--dim);font-size:12px}
+.form input[type=text],.form input[type=password],.form input[type=url]{display:block;width:100%;margin-top:4px;padding:8px 10px;background:#0f1117;color:var(--fg);border:1px solid var(--line);border-radius:6px;font:inherit}
+.card.wide{margin-bottom:16px}.card p{color:var(--dim);margin:0 0 10px}
+table.lt{width:100%;border-collapse:collapse}table.lt td{padding:5px 8px;border-top:1px solid var(--line);vertical-align:middle}
+table.lt input[type=text]{width:100%;padding:5px 8px;background:#0f1117;color:var(--fg);border:1px solid var(--line);border-radius:6px;font:inherit}
+table.lt tr.miss td{opacity:.55}
+.pat{display:flex;gap:8px;align-items:center;margin-bottom:8px}.pat b{width:90px;color:var(--dim);font-weight:600}
+.pat code{flex:1;background:#0f1117;border:1px solid var(--line);border-radius:6px;padding:7px 10px;overflow-x:auto;white-space:nowrap;font-size:12px}
+.sortbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:0 0 12px;color:var(--dim)}
+.sortbar select{background:#0f1117;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:5px 8px;font:inherit}
+.copybtn{padding:2px 8px;font-size:11px}
 </style>
 </head>
 <body>
@@ -1492,7 +1811,7 @@ button.th2{border-color:#b48cf5;color:#d5bcff}
 
 <header id="bar" style="display:none">
   <h1>Cover Rotator</h1>
-  <div class="tabs"><button id="tabB" class="on">Backdrops</button><button id="tabC">Covers</button><button id="tabM">Maintenance</button></div>
+  <div class="tabs"><button id="tabB" class="on">Backdrops</button><button id="tabC">Covers</button><button id="tabS">Settings</button><button id="tabM">Maintenance</button></div>
   <span id="bfilters" style="display:contents">
   <input id="q" type="search" placeholder="Search title" size="18">
   <select id="ftype"><option value="">Movies and shows</option><option value="movie">Movies</option><option value="show">Shows</option></select>
@@ -1508,12 +1827,13 @@ button.th2{border-color:#b48cf5;color:#d5bcff}
 <div id="pager"></div>
 <div id="lgrid" class="hide"></div>
 <div id="mwrap" class="hide"></div>
+<div id="swrap" class="hide"></div>
 
 <div id="overlay"><div id="modal"></div></div>
 <div id="toast"></div>
 
 <script>
-const S = {token: sessionStorage.getItem("cr_token") || "", all: [], page: 0, per: 24, cur: null, tab: "b", lists: [], hours: 0, bdOn: true, mode: null};
+const S = {token: sessionStorage.getItem("cr_token") || "", all: [], page: 0, per: 24, cur: null, tab: "b", lists: [], hours: 0, bdOn: true, mode: null, base: location.origin, sort: JSON.parse(sessionStorage.getItem("cr_sort") || '{"by":"best","dir":"desc"}'), jf: []};
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const tier = w => !w ? "none" : w >= 3800 ? "4k" : w >= 2500 ? "1440" : w >= 1900 ? "1080" : "low";
@@ -1543,6 +1863,24 @@ async function api(path, body) {
   return j;
 }
 
+function copyText(t) {
+  const done = () => toast("Copied");
+  if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(t).then(done, () => fallbackCopy(t)); }
+  else fallbackCopy(t);
+}
+function fallbackCopy(t) {
+  const a = document.createElement("textarea"); a.value = t; a.style.cssText = "position:fixed;opacity:0";
+  document.body.appendChild(a); a.select();
+  try { document.execCommand("copy"); toast("Copied"); } catch (e) { toast("Copy failed - select the text and copy it", true); }
+  a.remove();
+}
+function idUrl(kind, d) {
+  const t = d.type === "movie" ? "movie" : "series", ids = d.ids || {};
+  const id = ids.tmdb || (d.type !== "movie" && ids.tvdb) || ids.imdb;
+  if (!id) return null;
+  return `${S.base}/${kind}/${id}` + (/^\d+$/.test(String(id)) ? `?type=${t}` : "");
+}
+
 function showLogin(msg) {
   $("#login").style.display = "block"; $("#bar").style.display = "none";
   $("#grid").innerHTML = ""; $("#pager").innerHTML = "";
@@ -1555,6 +1893,9 @@ async function load() {
   try {
     const L = await api("/api/lists");
     S.lists = L.lists; S.hours = L.rotate_hours; S.bdOn = L.backdrops;
+    S.settings = await api("/api/settings");
+    const bu = S.settings.base_url || "";
+    S.base = bu && !/localhost|example\.com/.test(bu) ? bu.replace(/\/+$/, "") : location.origin;
     $("#bar").style.display = "flex"; $("#login").style.display = "none";
     if (S.bdOn) {
       const d = await api("/api/titles");
@@ -1562,19 +1903,92 @@ async function load() {
       const lists = [...new Set(S.all.flatMap(t => t.lists))].sort();
       $("#flist").innerHTML = '<option value="">All lists</option>' + lists.map(l => `<option>${esc(l)}</option>`).join("");
     } else { S.all = []; S.tab = "c"; }
-    setTab(S.tab);
+    setTab(S.lists.length ? S.tab : "s");
   } catch (e) { if ($("#login").style.display !== "block") showLogin(e.message); }
 }
 
 function setTab(t) {
   S.tab = t;
-  $("#tabB").className = t === "b" ? "on" : ""; $("#tabC").className = t === "c" ? "on" : ""; $("#tabM").className = t === "m" ? "on" : "";
+  $("#tabB").className = t === "b" ? "on" : ""; $("#tabC").className = t === "c" ? "on" : ""; $("#tabM").className = t === "m" ? "on" : ""; $("#tabS").className = t === "s" ? "on" : "";
+  $("#swrap").classList.toggle("hide", t !== "s");
   $("#bfilters").classList.toggle("hide", t !== "b");
   $("#grid").classList.toggle("hide", t !== "b"); $("#pager").classList.toggle("hide", t !== "b");
   $("#lgrid").classList.toggle("hide", t !== "c"); $("#mwrap").classList.toggle("hide", t !== "m");
-  if (t === "b") render(); else if (t === "c") renderLists(); else renderMaint();
+  if (t === "b") render(); else if (t === "c") renderLists(); else if (t === "s") renderSettings(); else renderMaint();
 }
-$("#tabB").onclick = () => setTab("b"); $("#tabC").onclick = () => setTab("c"); $("#tabM").onclick = () => setTab("m");
+$("#tabB").onclick = () => setTab("b"); $("#tabC").onclick = () => setTab("c"); $("#tabM").onclick = () => setTab("m"); $("#tabS").onclick = () => setTab("s");
+
+async function renderSettings() {
+  $("#count").textContent = "";
+  let st;
+  try { st = await api("/api/settings"); S.settings = st; } catch (e) { $("#swrap").innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+  const j = st.jellyfin, b = S.base;
+  $("#swrap").innerHTML = `
+    <div class="card wide form"><h3>AIOMetadata (Jellyfin)</h3>
+      <p>Paste the Jellyfin server address from AIOMetadata (the <b>Jellyfin</b> button next to Install), plus the username and client password from that dialog. Your lists are read from there, so you don't need a <code>LISTS</code> variable.</p>
+      <label>Server address<input type="url" id="s_url" placeholder="https://aiometadata.example.com/jellyfin/your-configuration-id" value="${esc(j.url)}"></label>
+      <label>Username<input type="text" id="s_user" value="${esc(j.user)}" autocomplete="off"></label>
+      <label>Password<input type="password" id="s_pass" placeholder="${j.has_password ? "saved - leave empty to keep it" : ""}" autocomplete="new-password"></label>
+      <button class="primary" id="s_connect">Connect and save</button> <span id="s_status" style="margin-left:10px;color:var(--dim)">${j.configured ? "Saved." : ""}</span>
+    </div>
+    <div class="card wide"><h3>Lists</h3>
+      <p>Tick the lists you want covers for. The <b>cover key</b> is the permanent address <code>${esc(b)}/cover/&lt;key&gt;.jpg</code>. To keep an address you already use, type the same key here.
+      ${st.env_lists.length ? `<br>${st.env_lists.length} list(s) come from the <code>LISTS</code> variable and aren't shown here.` : ""}</p>
+      <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap"><button id="s_load" ${j.configured ? "" : "disabled"}>${S.jf.length ? "Reload lists" : "Load lists from AIOMetadata"}</button>
+        <button id="s_all" class="hide">Select all</button><button id="s_none" class="hide">Select none</button><button class="primary hide" id="s_save">Save lists</button></div>
+      <div id="s_lists"></div>
+    </div>
+    <div class="card wide"><h3>URL patterns</h3>
+      <p>Use these in other apps. <code>{type}</code> is <code>movie</code> or <code>series</code>. ${b === location.origin ? "Set <code>BASE_URL</code> so these use your public address." : ""}</p>
+      ${[["Backdrop", `${b}/backdrop/{tmdb_id}?type={type}`], ["Thumbnail", `${b}/thumb/{tmdb_id}?type={type}`], ["List cover", `${b}/cover/<key>.jpg`]].map(r => `<div class="pat"><b>${r[0]}</b><code>${esc(r[1])}</code><button class="copybtn" data-copy="${esc(r[1])}">Copy</button></div>`).join("")}
+      <p style="margin-top:8px">For one title, open it on the Backdrops tab: its window has the exact backdrop and thumbnail URLs to copy.</p>
+    </div>`;
+  document.querySelectorAll("#swrap [data-copy]").forEach(x => x.onclick = () => copyText(x.dataset.copy));
+  $("#s_connect").onclick = async () => {
+    const bt = $("#s_connect"); bt.disabled = true; $("#s_status").textContent = "Connecting...";
+    try {
+      const r = await api("/api/jf_connect", {url: $("#s_url").value, user: $("#s_user").value, password: $("#s_pass").value});
+      $("#s_status").textContent = `Connected to ${r.server || "server"} as ${r.user}. Saved.`; $("#s_pass").value = ""; $("#s_load").disabled = false; loadJf();
+    } catch (e) { $("#s_status").textContent = ""; toast(e.message, true); }
+    bt.disabled = false;
+  };
+  $("#s_load").onclick = loadJf;
+  $("#s_all").onclick = () => { S.jf.forEach(l => { if (!l.missing) l.enabled = true; }); drawJf(); };
+  $("#s_none").onclick = () => { S.jf.forEach(l => l.enabled = false); drawJf(); };
+  $("#s_save").onclick = saveJf;
+  if (S.jf.length) drawJf(); else if (j.configured) loadJf();
+}
+async function refreshData() {
+  try {
+    const L = await api("/api/lists"); S.lists = L.lists; S.bdOn = L.backdrops;
+    if (S.bdOn) { S.all = (await api("/api/titles")).titles;
+      const ls = [...new Set(S.all.flatMap(t => t.lists))].sort();
+      $("#flist").innerHTML = '<option value="">All lists</option>' + ls.map(l => `<option>${esc(l)}</option>`).join(""); }
+  } catch (e) {}
+}
+async function loadJf() {
+  $("#s_lists").innerHTML = '<p style="color:var(--dim)">Reading your lists from AIOMetadata...</p>';
+  try { S.jf = (await api("/api/jf_discover")).lists; drawJf(); }
+  catch (e) { $("#s_lists").innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+function drawJf() {
+  ["#s_all", "#s_none", "#s_save"].forEach(i => $(i).classList.remove("hide"));
+  $("#s_lists").innerHTML = `<table class="lt">${S.jf.map((l, n) => `<tr class="${l.missing ? "miss" : ""}">
+    <td style="width:28px"><input type="checkbox" data-jf="${n}" ${l.enabled ? "checked" : ""}></td>
+    <td style="padding-left:${8 + (l.depth || 0) * 18}px">${esc(l.feed ? l.name + " (feed)" : l.name)}${l.missing ? ' <span class="b">no longer in AIOMetadata</span>' : ""}</td>
+    <td style="width:260px"><input type="text" data-jfkey="${n}" value="${esc(l.key)}" spellcheck="false"></td></tr>`).join("")}</table>`;
+  document.querySelectorAll("[data-jf]").forEach(x => x.onchange = () => S.jf[+x.dataset.jf].enabled = x.checked);
+  document.querySelectorAll("[data-jfkey]").forEach(x => x.oninput = () => S.jf[+x.dataset.jfkey].key = x.value);
+}
+async function saveJf() {
+  const bt = $("#s_save"); bt.disabled = true;
+  try {
+    const r = await api("/api/jf_lists", {lists: S.jf.map(l => ({path: l.path, key: l.key, enabled: !!l.enabled}))});
+    toast(`Saved. ${r.enabled} list(s) enabled${r.started.length ? "; picking their first covers now" : ""}.`);
+    setTimeout(refreshData, 3000); setTimeout(refreshData, 15000);
+  } catch (e) { toast(e.message, true); }
+  bt.disabled = false;
+}
 
 async function renderMaint() {
   $("#count").textContent = "";
@@ -1632,9 +2046,12 @@ function renderLists() {
       <div class="img"><img loading="lazy" src="/cover/${esc(l.key)}.jpg?v=${esc(l.ver)}" alt="" onerror="this.style.display='none'"></div>
       <div class="meta"><div class="t">${esc(l.key)}</div>
         <div class="s">${l.title ? esc(l.title) + (l.year ? " (" + esc(l.year) + ")" : "") : "(pending)"} &middot; ${l.count} items</div>
-        <div class="badges">${l.pinned ? '<span class="b pin">kept</span>' : l.next ? `<span class="b">next ${inH(l.next)}</span>` : ""}</div></div></div>`).join("");
+        <div class="badges">${l.pinned ? '<span class="b pin">kept</span>' : l.next ? `<span class="b">next ${inH(l.next)}</span>` : ""}<button class="copybtn" data-copy="${esc(S.base)}/cover/${esc(l.key)}.jpg">Copy URL</button></div></div></div>`).join("");
 }
-$("#lgrid").onclick = e => { const t = e.target.closest(".tile"); if (t) openList(t.dataset.list); };
+$("#lgrid").onclick = e => {
+  const cp = e.target.closest("[data-copy]"); if (cp) { copyText(cp.dataset.copy); return; }
+  const t = e.target.closest(".tile"); if (t) openList(t.dataset.list);
+};
 
 async function openList(key) {
   $("#overlay").style.display = "block";
@@ -1742,8 +2159,19 @@ function card(c, d) {
       <a href="${esc(c.url)}" target="_blank" rel="noopener">full size</a></div></div></div>`;
 }
 
+function sortC(arr, d) {
+  const by = S.sort.by; if (by === "best") return arr;
+  const val = c => by === "res" ? (c.width || 0) * (c.height || 0) : by === "size" ? (c.bytes || 0)
+    : by === "source" ? (srcLabel[c.source] || c.source || "")
+    : ((!S.mode && c.src_id === d.current ? 2 : 0) + (!S.mode && d.thumbs && c.src_id === d.thumb_current ? 1 : 0));
+  const sgn = S.sort.dir === "asc" ? 1 : -1;
+  return arr.slice().sort((a, b) => {
+    const x = val(a), y = val(b), r = typeof x === "string" ? x.localeCompare(y) : x - y;
+    return r ? r * sgn : (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0);
+  });
+}
 function renderCompare() {
-  const d = S.cur, ok = d.candidates.filter(c => c.eligible), bad = d.candidates.filter(c => !c.eligible);
+  const d = S.cur, ok = sortC(d.candidates.filter(c => c.eligible), d), bad = sortC(d.candidates.filter(c => !c.eligible), d);
   $("#modal").innerHTML = `
     <div class="top"><div><h2>${esc(d.title)}</h2>
       <div style="color:var(--dim)">${S.mode ? `Choosing the cover for <b>${esc(S.mode)}</b>${d.cover_current ? " &middot; this title is the current cover" : ""} &middot; ` : ""}${ok.length} usable candidates${bad.length ? `, ${bad.length} not 16:9` : ""}${S.mode ? "" : d.pinned ? " &middot; backdrop pinned" : " &middot; backdrop chosen automatically"}${!S.mode && d.thumbs ? ` &middot; thumbnail ${d.thumb_pinned ? "pinned" : "automatic"}${d.thumb_same ? " (same picture as backdrop)" : ""}${d.thumb_size ? ` &middot; saved file ${d.thumb_size}, ${d.thumb_kb} KB` : ""}` : ""}</div></div>
@@ -1753,9 +2181,17 @@ function renderCompare() {
       ${!S.mode && d.pinned ? '<button id="unpin">Backdrop: automatic</button>' : ""}
       <button id="rescan">Refresh candidates</button><button id="close">Close</button></div>
     ${d.errors.length ? `<p class="err">Some sources failed: ${esc(d.errors.join("; "))}</p>` : ""}
+    <div class="sortbar"><span>Sort by</span>
+      <select id="csort">${[["best", "Best first"], ["res", "Resolution"], ["size", "File size"], ["source", "Source"]].concat(S.mode ? [] : [["inuse", "In use / not in use"]]).map(o => `<option value="${o[0]}" ${S.sort.by === o[0] ? "selected" : ""}>${o[1]}</option>`).join("")}</select>
+      <button id="cdir" ${S.sort.by === "best" ? "disabled" : ""}>${S.sort.dir === "asc" ? "\u2191 Ascending" : "\u2193 Descending"}</button>
+      <span style="flex:1"></span>
+      ${idUrl("backdrop", d) ? `<span>Copy URL:</span><button class="copybtn" data-copy="${esc(idUrl("backdrop", d))}">Backdrop</button>${d.thumbs ? `<button class="copybtn" data-copy="${esc(idUrl("thumb", d))}">Thumbnail</button>` : ""}` : ""}</div>
     <div class="cands">${ok.map(c => card(c, d)).join("") || '<p style="color:var(--dim)">No usable 16:9 backdrops found for this title.</p>'}</div>
     ${bad.length ? `<details style="margin-top:14px"><summary style="cursor:pointer;color:var(--dim)">Not 16:9 (cannot be used)</summary><div class="cands" style="margin-top:10px">${bad.map(c => card(c, d)).join("")}</div></details>` : ""}`;
   $("#close").onclick = closeModal;
+  $("#csort").onchange = () => { S.sort.by = $("#csort").value; S.sort.dir = S.sort.by === "source" ? "asc" : "desc"; sessionStorage.setItem("cr_sort", JSON.stringify(S.sort)); renderCompare(); };
+  $("#cdir").onclick = () => { S.sort.dir = S.sort.dir === "asc" ? "desc" : "asc"; sessionStorage.setItem("cr_sort", JSON.stringify(S.sort)); renderCompare(); };
+  document.querySelectorAll("#modal [data-copy]").forEach(b => b.onclick = () => copyText(b.dataset.copy));
   if ($("#back")) $("#back").onclick = () => openList(S.mode);
   $("#rescan").onclick = () => openCompare(d.key, true, S.mode);
   if ($("#unpin")) $("#unpin").onclick = async () => {
@@ -2059,6 +2495,14 @@ class H(BaseHTTPRequestHandler):
             if method == "POST":
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+            if method == "GET" and name == "settings":
+                return self._json(200, settings_view())
+            if method == "POST" and name == "jf_connect":
+                return self._json(200, jf_connect(body))
+            if method == "GET" and name == "jf_discover":
+                return self._json(200, jf_discover_view())
+            if method == "POST" and name == "jf_lists":
+                return self._json(200, jf_save_lists(body))
             if method == "GET" and name == "stats":
                 return self._json(200, maint_stats())
             if method == "POST" and name == "maint":

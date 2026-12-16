@@ -7,16 +7,16 @@ services:
       - "8099:8099"
     environment:
       # --- Required ---------------------------------------------------------
-      MDBLIST_API_KEY: your-mdblist-key
       TMDB_API_KEY: your-tmdb-key            # v3 key or v4 read token
       TVDB_API_KEY: your-tvdb-key            # optional; shows/anime and extra backdrops use it
+      # MDBLIST_API_KEY: ""                   # optional; only for MDBList lists (LISTS below)
       # TVDB_PIN: ""                         # only for subscriber-type TVDB keys
       FANART_API_KEY: your-fanart-key        # optional; adds fanart.tv backdrops to the comparison
       # FANART_CLIENT_KEY: ""                # optional personal fanart.tv key
 
       # --- Public address and admin ----------------------------------------
       BASE_URL: https://covers.example.com   # only used to display links
-      ADMIN_TOKEN: change-me                 # enables /rotate and /backdrops/run; empty = disabled
+      ADMIN_TOKEN: change-me                 # required for /browse and the Settings tab; empty = disabled
 
       # --- Covers -----------------------------------------------------------
       ROTATE_HOURS: 48                       # how often each list's cover changes
@@ -41,15 +41,14 @@ services:
       # BACKDROP_PREFER_TEXTLESS: "true"     # textless art always beats art with a title on it
       # BACKDROP_CACHE_SECONDS: 86400
 
-      # --- Lists: one per line, key=mdblist-username/list-slug --------------
-      # The key becomes the cover URL: /cover/<key>.jpg
-      LISTS: |
-        horror=yourusername/horror-films
-        comedy=yourusername/comedy-films
-        anime=yourusername/anime-watchlist
-        # Your MDBList account feeds (shows):
-        # nextup=@upnext
-        # upcoming=@upnext/upcoming?days=30
+      # --- Lists ------------------------------------------------------------
+      # Normally set up in the browser: /browse > Settings (paste your AIOMetadata
+      # Jellyfin address, username and password). Nothing is needed here.
+      # Optional MDBList lists instead (needs MDBLIST_API_KEY), key=username/slug:
+      # LISTS: |
+      #   horror=yourusername/horror-films
+      #   nextup=@upnext
+      # BASE_URL: https://covers.example.com   # shown in copied URLs
     volumes:
       - cover-data:/data
 

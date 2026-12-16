@@ -1,6 +1,8 @@
 # Cover Rotator
 
-Rotating, random landscape "covers" for your [MDBList](https://mdblist.com) lists, plus the
+> **This is a personal project, hosted at home. Feel free to use it under the licence, but please do not charge for it. No security has been baked in due to where I use it. No support is given. Use it at your own risk.**
+
+Rotating, random landscape "covers" for your [AIOMetadata](https://github.com/cedya77/aiometadata) (Jellyfin) or [MDBList](https://mdblist.com) lists, plus the
 best-quality backdrop for every title in them.
 
 Each list gets **one permanent URL**. The image behind it switches to a random item from that
@@ -20,9 +22,11 @@ Emby, Kometa, dashboards and so on.
 
 ## Quick start
 
-You need an [MDBList API key](https://mdblist.com/preferences/), a
+You need a
 [TMDB API key](https://www.themoviedb.org/settings/api) (v3 key or v4 read token), and optionally a
-[TVDB v4 key](https://thetvdb.com/api-information).
+[TVDB v4 key](https://thetvdb.com/api-information). Lists come either from your AIOMetadata
+instance (entered in the **Settings** tab, no variables needed) or from MDBList (needs an
+[MDBList API key](https://mdblist.com/preferences/)).
 
 Download [`docker-compose.yml`](docker-compose.yml), put your keys in it, edit the `LISTS` block,
 then start it. Everything is configured inside the compose file; there is no separate env file.
@@ -30,7 +34,7 @@ then start it. Everything is configured inside the compose file; there is no sep
 **Linux / macOS**
 ```bash
 curl -O https://raw.githubusercontent.com/DanaramaPyjama/cover-rotator/main/docker-compose.yml
-nano docker-compose.yml    # add your keys and edit the LISTS block
+nano docker-compose.yml    # add your keys (and an ADMIN_TOKEN)
 docker compose up -d
 docker compose logs -f
 ```
@@ -38,16 +42,44 @@ docker compose logs -f
 **Windows (PowerShell, Docker Desktop)**
 ```powershell
 Invoke-WebRequest https://raw.githubusercontent.com/DanaramaPyjama/cover-rotator/main/docker-compose.yml -OutFile docker-compose.yml
-notepad docker-compose.yml    # add your keys and edit the LISTS block
+notepad docker-compose.yml    # add your keys (and an ADMIN_TOKEN)
 docker compose up -d
 docker compose logs -f
 ```
 
-Open `http://<host>:8099/` for a preview of every list's current cover.
+Open `http://<host>:8099/browse`, enter your `ADMIN_TOKEN`, and go to the **Settings** tab to add your lists.
 
 ## Lists
 
-One per line, `key=username/list-slug`. The slug comes from the list's mdblist.com address
+### From AIOMetadata (recommended)
+
+In AIOMetadata, open your configuration and use the **Jellyfin** button to get the server address
+(`https://aiometadata.example.com/jellyfin/<configuration-id>`), the username and the client password.
+Then in `/browse` > **Settings**:
+
+1. Paste the address, username and password and press **Connect and save**.
+2. Press **Load lists**, tick the lists you want and press **Save lists**.
+
+Every list is shown with a **cover key**, which is its permanent address `/cover/<key>.jpg`. Keys are
+suggested from the list path (`film-watchlist`); to keep an address you already use, type the same key.
+Next Up and Upcoming (the home-screen rows that aren't visible in AIOMetadata's own UI) are offered too.
+Only libraries visible to the user are listed.
+
+Notes:
+- Movies are identified by their TMDB id and shows by TVDB, falling back to TMDB. Movie TVDB ids from
+  AIOMetadata are unreliable, so they're ignored.
+- Anime with only MyAnimeList/AniList/Kitsu ids are matched on TVDB by name (and year). Each match is
+  logged and remembered in `/data/jf_names.json`.
+- The password is stored **in plain text** in `/data/settings.json` inside the data volume, and is never
+  shown again by the UI or API.
+- `JELLYFIN_URL`, `JELLYFIN_USER` and `JELLYFIN_PASSWORD` can be set as variables instead; the Settings
+  tab wins when both exist.
+- If you set a `LISTS` variable too, those lists still work and win on key clashes. You can delete `LISTS`
+  once you've re-enabled the same keys in Settings; the history for a key is kept.
+
+### From MDBList
+
+Needs `MDBLIST_API_KEY`. One per line in the `LISTS` variable, `key=username/list-slug`. The slug comes from the list's mdblist.com address
 (`mdblist.com/lists/<username>/<slug>`). A slug without the username returns a 404. Lines starting
 with `#` are ignored.
 
@@ -77,13 +109,14 @@ Environment variables override the file.
 
 | Variable | Default | Notes |
 |---|---|---|
-| `MDBLIST_API_KEY` | required | |
+| `MDBLIST_API_KEY` | empty | Only needed for MDBList lists (`LISTS`) |
+| `JELLYFIN_URL` / `JELLYFIN_USER` / `JELLYFIN_PASSWORD` | empty | AIOMetadata's Jellyfin address and login. Normally entered in the Settings tab instead |
 | `TMDB_API_KEY` | required | v3 key or v4 read token |
 | `TVDB_API_KEY` | empty | Without it, shows use TMDB and TVDB backdrops are skipped |
 | `TVDB_PIN` | empty | Only for subscriber-type TVDB keys |
 | `FANART_API_KEY` | empty | [fanart.tv](https://fanart.tv/get-an-api-key/) project key. Adds fanart.tv images to the backdrop comparison |
 | `FANART_CLIENT_KEY` | empty | Optional personal fanart.tv key (newer uploads appear sooner) |
-| `LISTS` | required | `key=username/slug`, one per line |
+| `LISTS` | empty | MDBList lists, `key=username/slug`, one per line. Optional |
 | `BASE_URL` | `http://localhost:8099` | Public address, used only to display links |
 | `ROTATE_HOURS` | 48 | How often each cover changes |
 | `SYNC_HOURS` | 0 | `0` re-reads a list from MDBList only when its cover is about to rotate (one API call per list per rotation). Set e.g. `24` to also sync on a fixed schedule |
@@ -92,7 +125,7 @@ Environment variables override the file.
 | `CACHE_MAX_MB` | 0 | Size limit for the cover image cache. When exceeded, the oldest images that are not a list's current cover are deleted (they're simply downloaded again if needed). `0` = unlimited |
 | `FALLBACK_TO_TMDB` | true | Shows: use TMDB if TVDB has no background |
 | `CACHE_SECONDS` | 900 | How long browsers and apps may cache a cover. `0` makes them always check with the server first; the image is only re-sent when the pick has changed |
-| `ADMIN_TOKEN` | empty | Enables `/rotate` and `/backdrops/run`. Empty means disabled |
+| `ADMIN_TOKEN` | empty | Enables `/browse` management, `/rotate` and `/backdrops/run`. Empty means disabled |
 | `BACKDROPS_ENABLED` | false | Turns on the best-quality backdrop service (see below) |
 | `BACKDROP_ON_DEMAND` | false | Also fetch titles that aren't in your lists when they are requested |
 | `BACKDROP_REFRESH_DAYS` | 30 | How often to re-check each title for better art. `0` means never |
@@ -246,6 +279,19 @@ The **Covers** tab shows every list with its current cover and when it next rota
 - **Resume rotation** ends a kept cover and restarts the countdown. **Pick random now** re-rolls
   immediately (and also ends a kept cover).
 - The Covers tab works even when `BACKDROPS_ENABLED` is false (the Backdrops tab needs it).
+
+#### Comparing and sorting
+
+Opening a title shows every candidate image. Sort them by **resolution, file size, source or in use / not in
+use**, ascending or descending; the choice is remembered for the session. The **Copy URL** buttons give the
+exact backdrop or thumbnail address for that title.
+
+#### Settings tab
+
+AIOMetadata connection, list selection, and copyable **URL patterns**:
+`/backdrop/{tmdb_id}?type={type}`, `/thumb/{tmdb_id}?type={type}` and `/cover/<key>.jpg` (`type` is `movie`
+or `series`). Each list tile on the Covers tab also has a Copy URL button. Set `BASE_URL` so copied links
+use your public address.
 
 #### Maintenance tab
 
