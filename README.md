@@ -298,7 +298,7 @@ use your public address.
 The top of the Maintenance tab shows what the background worker is doing right now: lists being read, backdrops
 being fetched and thumbnails being built, each with a progress bar, speed, estimated time left and the title
 currently being processed. It also shows the result of the last run and when the next automatic check is due.
-**Fetch what's waiting now** starts a run immediately instead of waiting for the next check.
+**Fetch what's waiting now** starts a run immediately instead of waiting for the next check, and **Stop the current run** ends one early. If you change lists while a run is going (untick, or Re-read lists), it drops titles that are no longer in a list instead of finishing the old queue.
 
 #### Removing items that are in no list
 

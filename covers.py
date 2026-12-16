@@ -532,6 +532,7 @@ def load_items(key):
 def sync_list(key):
     src = list_defs()[key]["source"]
     log.info("syncing %s (%s)", key, src)
+    global LIST_GEN
     PROG["sync"] = {"state": "running", "current": key, "since": time.time(), "last": PROG["sync"].get("last")}
     try:
         items = jf_items(src[len("jellyfin:"):]) if src.startswith("jellyfin:") else mdblist_items(src)
@@ -543,6 +544,7 @@ def sync_list(key):
         log.warning("%s returned 0 items - keeping previous copy", key)
         return
     (LISTS / f"{key}.json").write_text(json.dumps(items))
+    LIST_GEN += 1
     with LOCK:
         STATE["lists"].setdefault(key, {})["synced_at"] = time.time()
         save_state()
@@ -1597,6 +1599,8 @@ class Busy(Exception):
     pass
 
 MAINT = {"busy": None}
+LIST_GEN = 0                 # bumped whenever a list changes, so a running backdrop pass re-checks what is still wanted
+BD_CANCEL = threading.Event()
 PROG = {"bd": {"state": "idle"}, "th": {"state": "idle"}, "sync": {"state": "idle"}, "next": None}
 MAINT_LOCK = threading.Lock()
 BD_WORKER_ON = False
@@ -1786,8 +1790,14 @@ def maint_run(action, opts=None):
             raise ValueError("backdrops are switched off (BACKDROPS_ENABLED)")
         if PROG["bd"].get("state") == "running" or PROG["th"].get("state") == "running":
             return "A backdrop run is already in progress - see the progress panel."
+        BD_CANCEL.clear()
         bd_kick()
         return "Started a backdrop run: it fetches everything that is still waiting, then builds thumbnails."
+    if action == "stop_pass":
+        if PROG["bd"].get("state") != "running" and PROG["th"].get("state") != "running":
+            return "Nothing is running."
+        BD_CANCEL.set()
+        return "Stopping after the current title. Press 'Fetch what's waiting now' to start again."
     if action == "purge_art":
         n, b = art_purge()
         return f"Removed {n} cached cover images ({b / 1048576:.1f} MB). Current covers were kept."
@@ -1812,7 +1822,7 @@ def maint_run(action, opts=None):
                 except Exception as ex:
                     log.error("[%s] sync failed: %s", k, ex)
         _bg("list sync", go)
-        return "Re-reading every list from MDBList."
+        return "Re-reading every list. Watch the progress panel; a running backdrop run drops titles that are no longer in a list."
     if action == "recheck_backdrops":
         if not CFG["backdrops_enabled"]:
             raise ValueError("backdrops are disabled (BACKDROPS_ENABLED)")
@@ -2128,7 +2138,7 @@ async function renderMaint() {
       <div class="card"><h3>Thumbnails</h3><div class="big">${th.enabled ? th.count : "off"}</div><div class="sub">${th.enabled ? th.mb + " MB &middot; " + th.same_as_backdrop + " reuse the backdrop (no other picture exists)" : (th.pillow ? "disabled (THUMBS_ENABLED)" : "Pillow is not installed")}</div></div>
     </div>
     <div class="card prog" id="prog"><h3>Background work</h3><div id="progbody" style="color:var(--dim)">Loading...</div>
-      <div style="margin-top:10px"><button id="runpass" ${S.bdOn ? "" : "disabled"}>Fetch what's waiting now</button></div></div>
+      <div style="margin-top:10px;display:flex;gap:8px"><button id="runpass" ${S.bdOn ? "" : "disabled"}>Fetch what's waiting now</button><button id="stoppass" ${S.bdOn ? "" : "disabled"}>Stop the current run</button></div></div>
     ${st.busy ? `<p class="notice">Running: ${esc(st.busy)}...</p>` : ""}
     <div class="act"><div class="txt"><b>Get new covers for every list</b><small>Picks a new random title for each list right now. Lists you chose to keep are skipped unless you tick the box.</small>
       <div style="margin-top:6px;display:flex;gap:14px;flex-wrap:wrap"><label class="chk"><input type="checkbox" id="m_purge"> Purge the cover cache first (re-download the images)</label><label class="chk"><input type="checkbox" id="m_kept"> Include kept covers</label></div></div>
@@ -2156,6 +2166,9 @@ async function renderMaint() {
   };
   $("#runpass").onclick = async () => {
     try { const r = await api("/api/maint", {action: "run_pass"}); toast(r.message); setTimeout(pollProg, 800); } catch (e) { toast(e.message, true); }
+  };
+  $("#stoppass").onclick = async () => {
+    try { const r = await api("/api/maint", {action: "stop_pass"}); toast(r.message); setTimeout(pollProg, 1500); } catch (e) { toast(e.message, true); }
   };
   startProg();
   document.querySelectorAll("[data-act]").forEach(b => b.onclick = async () => {
@@ -2563,13 +2576,23 @@ def bd_status():
 
 def bd_pass():
     """Fetch/refresh the best backdrop for every title in every list. Returns titles seen."""
+    BD_CANCEL.clear()
     items = bd_catalogue()
     todo = [i for i in items if not (ikey(i) in BD_INDEX and _bd_fresh(BD_INDEX[ikey(i)]))]
     if todo:
         log.info("backdrops: %d titles in lists, %d to fetch/refresh", len(items), len(todo))
     bp = PROG["bd"] = {"state": "running" if todo else "idle", "total": len(todo), "done": 0, "current": "", "errors": 0,
                        "started": time.time(), "ended": None, "stopped": "", "prev": PROG["bd"].get("prev")}
+    gen, live = LIST_GEN, None
     for n, it in enumerate(todo):
+        if BD_CANCEL.is_set():
+            bp["stopped"] = "stopped by you"
+            break
+        if gen != LIST_GEN:                              # lists changed while running: skip titles no longer wanted
+            gen, live = LIST_GEN, {ikey(i) for i in bd_catalogue()}
+        if live is not None and ikey(it) not in live:
+            bp["total"] -= 1
+            continue
         if n % 5 == 0 and bd_over_limit():
             log.warning("backdrops: BACKDROP_MAX_MB=%d reached (%.0f MB used) - stopping; "
                         "raise the limit to fetch the remaining titles", CFG["backdrop_max_mb"],
@@ -2582,7 +2605,7 @@ def bd_pass():
         except Transient as e:
             bp["errors"] += 1
             log.warning("backdrop %s: %s", it.get("title"), e)
-        bp["done"] = n + 1
+        bp["done"] += 1
         time.sleep(0.3)
     bp.update(state="idle", current="", ended=time.time())
     if todo:
@@ -2595,6 +2618,14 @@ def bd_pass():
         tp = PROG["th"] = {"state": "running" if ths else "idle", "total": len(ths), "done": 0, "current": "", "errors": 0,
                            "started": time.time(), "ended": None, "stopped": "", "prev": PROG["th"].get("prev")}
         for n, it in enumerate(ths):
+            if BD_CANCEL.is_set():
+                tp["stopped"] = "stopped by you"
+                break
+            if gen != LIST_GEN:
+                gen, live = LIST_GEN, {ikey(i) for i in bd_catalogue()}
+            if live is not None and ikey(it) not in live:
+                tp["total"] -= 1
+                continue
             if n % 5 == 0 and bd_over_limit():
                 log.warning("thumbnails: BACKDROP_MAX_MB reached - stopping")
                 tp["stopped"] = "size limit reached"
@@ -2605,7 +2636,7 @@ def bd_pass():
             except Exception as ex:
                 tp["errors"] += 1
                 log.warning("thumbnail %s: %s", it.get("title"), ex)
-            tp["done"] = n + 1
+            tp["done"] += 1
             time.sleep(0.3)
         tp.update(state="idle", current="", ended=time.time())
         if ths:
