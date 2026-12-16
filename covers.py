@@ -1383,12 +1383,23 @@ def _jf_item(i, kind):
             it["tvdb"] = _tvdb_by_name(it["title"], it["year"])
     return it
 
+def _jf_raw_tree(node_id, depth=0):
+    """Children of a list. For a collection that holds other lists, the items of every list inside it."""
+    out = []
+    for k in jf_children(node_id, JF_FIELDS):
+        if k.get("Type") in JF_FOLDERS:
+            if depth < 3:
+                out += _jf_raw_tree(k["Id"], depth + 1)
+        else:
+            out.append(k)
+    return out
+
 def jf_items(path):
     """Items of a Jellyfin list as the rotator's normalised items. Episodes (Next Up / Upcoming) become their show."""
     if path in JF_FEEDS:
         raw = jf_get(JF_FEEDS[path][0], {"userId": jf_uid(), "Limit": 100, "Fields": JF_FIELDS}).get("Items", [])
     else:
-        raw = jf_children(jf_node(path)["Id"], JF_FIELDS)
+        raw = _jf_raw_tree(jf_node(path)["Id"])
     sids = sorted({i["SeriesId"] for i in raw if i.get("Type") == "Episode" and i.get("SeriesId")})
     series = {}
     for n in range(0, len(sids), 50):

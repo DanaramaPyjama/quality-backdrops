@@ -62,7 +62,7 @@ Then in `/browse` > **Settings**:
 
 Every list is shown with a **cover key**, which is its permanent address `/cover/<key>.jpg`. Keys are
 suggested from the list path (`film-watchlist`); to keep an address you already use, type the same key.
-Next Up and Upcoming (the home-screen rows that aren't visible in AIOMetadata's own UI) are offered too.
+You can also tick a whole collection (for example `Film`): its cover is then a random item from every list inside it, so you get one URL for the collection as well as one per list. Next Up and Upcoming (the home-screen rows that aren't visible in AIOMetadata's own UI) are offered too.
 Only libraries visible to the user are listed.
 
 Notes:
