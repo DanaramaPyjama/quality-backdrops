@@ -2763,6 +2763,8 @@ def worker():
         time.sleep(600)
 
 # --------------------------------------------------------------------------- web
+PUBLIC_IMG_PREFIXES = ("/cover/", "/backdrop/", "/thumb/")
+
 class H(BaseHTTPRequestHandler):
     server_version = "quality-backdrops"
 
@@ -2775,9 +2777,24 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         for k, v in (extra or {}).items():
             self.send_header(k, v)
+        if self.path.split("?")[0].startswith(PUBLIC_IMG_PREFIXES):      # images are public: let other web apps use them
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Expose-Headers", "X-Backdrop-Size, X-Backdrop-Source, ETag")
+            self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
         self.end_headers()
         if not head:
             self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        if not self.path.split("?")[0].startswith(PUBLIC_IMG_PREFIXES):
+            return self._send(404, b"")
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", self.headers.get("Access-Control-Request-Headers") or "*")
+        self.send_header("Access-Control-Max-Age", "86400")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _authed(self, url):
         tok = CFG["admin_token"]

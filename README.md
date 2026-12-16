@@ -352,6 +352,13 @@ docker compose pull && docker compose up -d
 Your covers, backdrops and rotation schedule are kept in the `/data` volume, so updates and restarts
 don't re-roll anything.
 
+## Using the images from other web apps
+
+`/cover/...`, `/backdrop/...` and `/thumb/...` send CORS headers (`Access-Control-Allow-Origin: *`), so a web
+app on another address, such as AIOStreams' web client, can load them with `fetch` or a `crossorigin` image
+without a browser error. Nothing under `/api` or `/browse` does, so the management page can't be read from
+another site. If a reverse proxy adds its own CORS headers, make sure it doesn't duplicate them.
+
 ## Behind a reverse proxy
 
 Point your proxy (Traefik, Caddy, nginx) at port 8099 and set `BASE_URL` to the public HTTPS
