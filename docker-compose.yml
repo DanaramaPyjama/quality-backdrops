@@ -32,13 +32,13 @@ services:
       MIN_BACKDROP_WIDTH: 1280               # prefer cover art at least this wide
       CACHE_MAX_MB: 0                        # cap the cover image cache (MB). 0 = unlimited; current covers are never deleted
 
-      # --- Best-quality backdrops (/backdrop/<id>) --------------------------
+      # --- Best-quality backdrops (/background/<id>) --------------------------
       BACKDROPS_ENABLED: "true"              # fetch the best backdrop for every title in your lists
       BACKDROP_ON_DEMAND: "false"            # also fetch titles that aren't in your lists when asked
       BACKDROP_REFRESH_DAYS: 30              # re-check each title for better art this often (0 = never)
       BACKDROP_CHECK_HOURS: 6                # how often the backdrop worker wakes up to look for work
       BACKDROP_MAX_MB: 0                     # stop fetching new backdrops above this size (MB). 0 = unlimited
-      THUMBS_ENABLED: "true"                 # also make small /thumb/<id> images (a different picture than the backdrop)
+      THUMBS_ENABLED: "true"                 # also make small /landscape-thumbs/<id> images (a different picture than the backdrop)
       # THUMB_WIDTH: 780                      # thumbnail width in pixels
       # THUMB_QUALITY: 85                     # thumbnail JPEG quality
       # BACKDROP_FANART: "true"             # use fanart.tv when FANART_API_KEY is set

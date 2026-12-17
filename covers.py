@@ -4,7 +4,7 @@ quality-backdrops: the best-quality backdrops for your AIOMetadata (Jellyfin) li
 
 Art sources: movies -> TMDB backdrops, TV shows & anime -> TVDB backgrounds.
 
-Every list gets one permanent URL:   http://<host>:<port>/cover/<list-key>.jpg
+Every list gets one permanent URL:   http://<host>:<port>/collection-hero/<list-key>.jpg
 The image behind that URL changes to a random item from the list every
 `rotate_hours` (default 48). Pure standard library - no pip installs needed.
 
@@ -93,7 +93,7 @@ def load_config():
     cfg.setdefault("data_dir", str(BASE / "data"))
     cfg.setdefault("base_url", f"http://localhost:{cfg['port']}")
     cfg.setdefault("admin_token", "")
-    cfg.setdefault("backdrops_enabled", False)       # best-quality /backdrop/... feature
+    cfg.setdefault("backdrops_enabled", False)       # best-quality /background/... feature
     cfg.setdefault("backdrop_prefetch", True)        # background-fetch every title in your lists
     cfg.setdefault("backdrop_on_demand", False)      # also fetch titles NOT in your lists when asked
     cfg.setdefault("backdrop_refresh_days", 30)      # re-check for better art (0 = never)
@@ -108,7 +108,7 @@ def load_config():
     cfg.setdefault("backdrop_max_mb", 0)             # backdrop library size limit (0 = unlimited)
     cfg.setdefault("backdrop_check_hours", 6)        # how often the backdrop worker looks for work
     cfg["backdrop_check_hours"] = max(0.1, cfg["backdrop_check_hours"])
-    cfg.setdefault("thumbs_enabled", True)           # small /thumb/... images (needs Pillow)
+    cfg.setdefault("thumbs_enabled", True)           # small /landscape-thumbs/... images (needs Pillow)
     cfg.setdefault("thumb_width", 780)               # thumbnail width in pixels
     cfg.setdefault("thumb_quality", 85)              # JPEG quality of thumbnails
     cfg.setdefault("cover_logo", False)              # put the title's logo on the full-size cover (top-left)
@@ -712,10 +712,10 @@ def rotate(key, force=False, blocking=True):
         LOCK.release()
 
 def cover_url(key):
-    return f"{CFG['base_url'].rstrip('/')}/cover/{key}.jpg"
+    return f"{CFG['base_url'].rstrip('/')}/collection-hero/{key}.jpg"
 
 def cover_thumb_url(key):
-    return f"{CFG['base_url'].rstrip('/')}/cover-thumb/{key}.jpg"
+    return f"{CFG['base_url'].rstrip('/')}/collection-covers/{key}.jpg"
 
 # --------------------------------------------------------------------------- cover files: full size + thumbnail
 # A list's cover is one pick. The full-size cover (optionally with the title's logo in the top-left corner) and
@@ -853,7 +853,7 @@ def cover_outputs(key):
     return (full if full.exists() else src), (thumb if thumb.exists() else src), tag
 
 # --------------------------------------------------------------------------- backdrops (best quality)
-# The highest-resolution landscape backdrop for each title, served at /backdrop/... so a
+# The highest-resolution landscape backdrop for each title, served at /background/... so a
 # metadata addon (e.g. AIOMetadata) can use it as a background override.
 BD_DIR = DATA / "backdrops"
 BD_INDEX_FILE = DATA / "backdrops.json"
@@ -2385,7 +2385,7 @@ async function renderSettings() {
       <p style="margin:8px 0 0">Hand-picked backdrops and thumbnails are never changed. A backdrop limit uses the best image at or under that width; if every image is wider, the narrowest one is used.</p>
     </div>
     <div class="card wide"><h3>Lists</h3>
-      <p>Tick the lists you want covers for. The <b>cover key</b> is the permanent address <code>${esc(b)}/cover/&lt;key&gt;.jpg</code>. To keep an address you already use, type the same key here.
+      <p>Tick the lists you want covers for. The <b>cover key</b> is the permanent address <code>${esc(b)}/collection-hero/&lt;key&gt;.jpg</code>. To keep an address you already use, type the same key here.
       ${st.env_lists.length ? `<br>${st.env_lists.length} list(s) come from the <code>LISTS</code> variable and aren't shown here.` : ""}</p>
       <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap"><button id="s_load" ${j.configured ? "" : "disabled"}>${S.jf.length ? "Reload lists" : "Load lists from AIOMetadata"}</button>
         <button id="s_all" class="hide">Select all</button><button id="s_none" class="hide">Select none</button><button class="primary hide" id="s_save">Save lists</button></div>
@@ -2393,7 +2393,7 @@ async function renderSettings() {
     </div>
     <div class="card wide"><h3>URL patterns</h3>
       <p>Use these in other apps. <code>{type}</code> is <code>movie</code> or <code>series</code>. ${b === location.origin ? "Set <code>BASE_URL</code> so these use your public address." : ""}</p>
-      ${[["Backdrop", `${b}/backdrop/{tmdb_id}?type={type}`], ["Thumbnail", `${b}/thumb/{tmdb_id}?type={type}`], ["Cover", `${b}/cover/<key>.jpg`], ["Cover thumbnail", `${b}/cover-thumb/<key>.jpg`]].map(r => `<div class="pat"><b>${r[0]}</b><code>${esc(r[1])}</code><button class="copybtn" data-copy="${esc(r[1])}">Copy</button></div>`).join("")}
+      ${[["Title background", `${b}/background/{tmdb_id}?type={type}`], ["Title landscape thumbnail", `${b}/landscape-thumbs/{tmdb_id}?type={type}`], ["Collection hero (full size)", `${b}/collection-hero/<key>.jpg`], ["Collection cover (thumbnail)", `${b}/collection-covers/<key>.jpg`]].map(r => `<div class="pat"><b>${r[0]}</b><code>${esc(r[1])}</code><button class="copybtn" data-copy="${esc(r[1])}">Copy</button></div>`).join("")}
       <p style="margin-top:8px">For one title, open it on the Titles tab: its window has the exact backdrop and thumbnail URLs to copy.</p>
     </div>`;
   document.querySelectorAll("#swrap [data-copy]").forEach(x => x.onclick = () => copyText(x.dataset.copy));
@@ -2559,10 +2559,10 @@ function renderLists() {
   $("#count").textContent = `${S.lists.length} lists \u00b7 rotates every ${S.hours} h`;
   $("#lgrid").innerHTML = S.lists.map(l => `
     <div class="tile" data-list="${esc(l.key)}">
-      <div class="img"><img loading="lazy" src="/cover/${esc(l.key)}.jpg?v=${esc(l.ver)}" alt="" onerror="this.style.display='none'"></div>
+      <div class="img"><img loading="lazy" src="/collection-hero/${esc(l.key)}.jpg?v=${esc(l.ver)}" alt="" onerror="this.style.display='none'"></div>
       <div class="meta"><div class="t">${esc(l.key)}</div>
         <div class="s">${l.title ? esc(l.title) + (l.year ? " (" + esc(l.year) + ")" : "") : "(pending)"} &middot; ${l.count} items</div>
-        <div class="badges">${l.pinned ? '<span class="b pin">kept</span>' : l.next ? `<span class="b">next ${inH(l.next)}</span>` : ""}<button class="copybtn" data-copy="${esc(S.base)}/cover/${esc(l.key)}.jpg">Copy URL</button>${l.thumbs ? `<button class="copybtn" data-copy="${esc(S.base)}/cover-thumb/${esc(l.key)}.jpg">Copy thumb URL</button>` : ""}</div></div></div>`).join("");
+        <div class="badges">${l.pinned ? '<span class="b pin">kept</span>' : l.next ? `<span class="b">next ${inH(l.next)}</span>` : ""}<button class="copybtn" data-copy="${esc(S.base)}/collection-hero/${esc(l.key)}.jpg">Copy URL</button>${l.thumbs ? `<button class="copybtn" data-copy="${esc(S.base)}/collection-covers/${esc(l.key)}.jpg">Copy thumb URL</button>` : ""}</div></div></div>`).join("");
 }
 $("#lgrid").onclick = e => {
   const cp = e.target.closest("[data-copy]"); if (cp) { copyText(cp.dataset.copy); return; }
@@ -2707,7 +2707,7 @@ function renderCompare() {
       <select id="csort">${[["best", "Best first"], ["res", "Resolution"], ["size", "File size"], ["source", "Source"]].concat(S.mode ? [] : [["inuse", "In use / not in use"]]).map(o => `<option value="${o[0]}" ${S.sort.by === o[0] ? "selected" : ""}>${o[1]}</option>`).join("")}</select>
       <button id="cdir" ${S.sort.by === "best" ? "disabled" : ""}>${S.sort.dir === "asc" ? "\u2191 Ascending" : "\u2193 Descending"}</button>
       <span style="flex:1"></span>
-      ${idUrl("backdrop", d) ? `<span>Copy URL:</span><button class="copybtn" data-copy="${esc(idUrl("backdrop", d))}">Backdrop</button>${d.thumbs ? `<button class="copybtn" data-copy="${esc(idUrl("thumb", d))}">Thumbnail</button>` : ""}` : ""}</div>
+      ${idUrl("background", d) ? `<span>Copy URL:</span><button class="copybtn" data-copy="${esc(idUrl("background", d))}">Backdrop</button>${d.thumbs ? `<button class="copybtn" data-copy="${esc(idUrl("landscape-thumbs", d))}">Thumbnail</button>` : ""}` : ""}</div>
     <div class="cands">${ok.map(c => card(c, d)).join("") || '<p style="color:var(--dim)">No usable 16:9 backdrops found for this title.</p>'}</div>
     ${bad.length ? `<details style="margin-top:14px"><summary style="cursor:pointer;color:var(--dim)">Not 16:9 (cannot be used)</summary><div class="cands" style="margin-top:10px">${bad.map(c => card(c, d)).join("")}</div></details>` : ""}`;
   $("#close").onclick = closeModal;
@@ -2847,7 +2847,7 @@ def bd_resolve(q):
         log.warning("backdrop fetch failed for %s: %s", it.get("title"), ex)
         return e
 
-# ---- request parsing: accepts /backdrop/<id>, /backdrop/<type>/<id>, and ?tmdb_id=&imdb_id=&type=...
+# ---- request parsing: accepts /background/<id>, /background/<type>/<id>, and ?tmdb_id=&imdb_id=&type=...
 def _clean(v):
     if v is None:
         return None
@@ -3023,7 +3023,7 @@ class BigQueueServer(ThreadingHTTPServer):
     request_queue_size = 256          # the default of 5 drops connections when a page asks for dozens of images at once
     daemon_threads = True
 
-PUBLIC_IMG_PREFIXES = ("/cover/", "/cover-thumb/", "/backdrop/", "/thumb/")
+PUBLIC_IMG_PREFIXES = ("/collection-hero/", "/collection-covers/", "/background/", "/landscape-thumbs/")
 
 class H(BaseHTTPRequestHandler):
     server_version = "quality-backdrops"
@@ -3216,12 +3216,12 @@ class H(BaseHTTPRequestHandler):
         url = urllib.parse.urlparse(self.path)
         parts = [p for p in url.path.split("/") if p]
 
-        if parts[:1] == ["backdrop"]:
+        if parts[:1] == ["background"]:
             if not CFG["backdrops_enabled"]:
                 return self._send(404, b"backdrops disabled", head=head)
             return self._backdrop(url, parts, head)
 
-        if parts[:1] == ["thumb"]:
+        if parts[:1] == ["landscape-thumbs"]:
             if not CFG["backdrops_enabled"]:
                 return self._send(404, b"backdrops disabled", head=head)
             return self._backdrop(url, parts, head, thumb=True)
@@ -3261,8 +3261,8 @@ class H(BaseHTTPRequestHandler):
                 BD_WAKE.set()
                 return self._send(200, b"queued", head=head)
 
-        if parts[:1] in (["cover"], ["cover-thumb"]) and len(parts) == 2:
-            thumb = parts[0] == "cover-thumb"
+        if parts[:1] in (["collection-hero"], ["collection-covers"]) and len(parts) == 2:
+            thumb = parts[0] == "collection-covers"
             key = parts[1].rsplit(".", 1)[0]
             if key not in list_defs():
                 return self._send(404, b"unknown list", head=head)

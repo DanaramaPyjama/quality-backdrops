@@ -82,7 +82,7 @@ you won't need most of these.
 | `SYNC_HOURS` | 0 | `0` re-reads a list only when its cover rotates; otherwise also every N hours |
 | `BACKDROP_MAX_WIDTH` | 0 | Largest backdrop width: 3840, 2560, 1920, 1280, or `0` for no limit (also in Settings) |
 | `COVER_MAX_WIDTH` | 1280 | Largest cover width, same choices; `0` = original (also in Settings) |
-| `THUMBS_ENABLED` | true | Make small thumbnails at `/thumb/...` |
+| `THUMBS_ENABLED` | true | Make small thumbnails at `/landscape-thumbs/...` |
 | `THUMB_DIFFERENT` | true | Backdrop thumbnail is a different picture from the backdrop; `false` = same, smaller (also in Settings) |
 | `COVER_LOGO` | false | Put the title's logo in the top-left corner of the full-size cover (also in Settings) |
 | `THUMB_WIDTH` / `THUMB_QUALITY` | 780 / 85 | Thumbnail size and JPEG quality |
@@ -108,15 +108,15 @@ you won't need most of these.
    client password. In **Settings**, paste them and press **Connect and save**. The password is stored in plain
    text in the data volume and never shown again.
 3. **Choose your lists.** Press **Load lists**, tick the lists you want, and **Save lists**. Each gets a **key**:
-   its permanent cover address is `/cover/<key>.jpg`. You can also tick a **collection**: its cover is a random
+   its permanent cover address is `/collection-hero/<key>.jpg`. You can also tick a **collection**: its cover is a random
    title from the lists you ticked inside it. Next Up and Upcoming are offered too.
 4. **Choose image quality.** Under **Image quality**, pick the largest backdrop and cover width, whether backdrop
    thumbnails are a different picture or the same one smaller, and whether covers get the title's logo.
 5. **Use the addresses in AIOMetadata.** The Settings tab shows copyable patterns:
-   - Backdrops, as AIOMetadata's artwork override: `/backdrop/{tmdb_id}?type={type}`
-   - Thumbnails: `/thumb/{tmdb_id}?type={type}`
-   - Covers, as each collection's **Cover image URL**: `/cover/<key>.jpg`
-   - Cover thumbnails: `/cover-thumb/<key>.jpg` (the same pick as the cover, smaller, so the two always change together)
+   - Backdrops, as AIOMetadata's artwork override: `/background/{tmdb_id}?type={type}`
+   - Thumbnails: `/landscape-thumbs/{tmdb_id}?type={type}`
+   - Covers, as each collection's **Cover image URL**: `/collection-hero/<key>.jpg`
+   - Cover thumbnails: `/collection-covers/<key>.jpg` (the same pick as the cover, smaller, so the two always change together)
 6. **Watch it work.** **Maintenance** shows progress while backdrops are fetched. The first run over a large
    library takes a while.
 

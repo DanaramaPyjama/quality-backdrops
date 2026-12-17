@@ -15,7 +15,7 @@ Then in `/browse` > **Settings**:
 1. Paste the address, username and password and press **Connect and save**.
 2. Press **Load lists**, tick the lists you want and press **Save lists**.
 
-Every list is shown with a **cover key**, which is its permanent address `/cover/<key>.jpg`. Keys are
+Every list is shown with a **cover key**, which is its permanent address `/collection-hero/<key>.jpg`. Keys are
 suggested from the list path (`film-watchlist`); to keep an address you already use, type the same key.
 You can also tick a whole collection (for example `Film`): its cover is then a random item from the lists you have ticked inside it (lists you did not tick are not included), so you get one URL for the collection as well as one per list. Next Up and Upcoming (the home-screen rows that aren't visible in AIOMetadata's own UI) are offered too.
 Only libraries visible to the user are listed.
@@ -38,7 +38,7 @@ Needs `MDBLIST_API_KEY`. One per line in the `LISTS` variable, `key=username/lis
 (`mdblist.com/lists/<username>/<slug>`). A slug without the username returns a 404. Lines starting
 with `#` are ignored.
 
-The key becomes the cover URL: `http://<host>:8099/cover/<key>.jpg`
+The key becomes the cover URL: `http://<host>:8099/collection-hero/<key>.jpg`
 
 ### Next Up and Upcoming
 
@@ -50,7 +50,7 @@ nextup=@upnext                      # shows you're partway through
 upcoming=@upnext/upcoming?days=30   # shows with episodes airing soon
 ```
 
-They behave like any other list, so each gets a rotating cover at `/cover/nextup.jpg`. Items are
+They behave like any other list, so each gets a rotating cover at `/collection-hero/nextup.jpg`. Items are
 shows, identified by the show's own TVDB and TMDB ids. To see the raw feed and what was extracted:
 
 ```bash
@@ -88,7 +88,7 @@ Environment variables override the file.
 | `BACKDROP_REFRESH_DAYS` | 30 | How often to re-check each title for better art. `0` means never |
 | `BACKDROP_CHECK_HOURS` | 6 | How often the backdrop worker wakes up to look for new or stale titles |
 | `BACKDROP_MAX_MB` | 0 | Size limit for the backdrop library. Once reached, no new titles are fetched (logged as a warning, shown as `over_limit` in `/backdrops/status`). Backdrops you pick by hand ignore the limit. `0` = unlimited |
-| `THUMBS_ENABLED` | true | Make small thumbnails served at `/thumb/...` (see [Best-quality backdrops](#best-quality-backdrops)) |
+| `THUMBS_ENABLED` | true | Make small thumbnails served at `/landscape-thumbs/...` (see [Best-quality backdrops](#best-quality-backdrops)) |
 | `THUMB_WIDTH` | 780 | Thumbnail width in pixels |
 | `THUMB_QUALITY` | 85 | Thumbnail JPEG quality |
 | `THUMB_DIFFERENT` | true | Backdrop thumbnail is a different picture from the backdrop. `false` just shrinks the backdrop. Also in the Settings tab. (Cover thumbnails are always the same picture; see [Covers](#covers-thumbnails-and-logos)) |
@@ -105,14 +105,14 @@ State and downloaded art live in the `/data` volume.
 
 | URL | Purpose |
 |---|---|
-| `/cover/<key>.jpg` | The rotating cover, full size |
-| `/cover-thumb/<key>.jpg` | Thumbnail of the same cover (same pick, same moment) |
+| `/collection-hero/<key>.jpg` | The rotating cover, full size |
+| `/collection-covers/<key>.jpg` | Thumbnail of the same cover (same pick, same moment) |
 | `/` | Redirects to `/browse` |
 | `/status` | JSON: current title and next rotation per list |
 | `/health` | Liveness check |
 | `/rotate/<key>?token=<ADMIN_TOKEN>` | Force a re-roll now |
-| `/backdrop/...` | Best-quality backdrop for a title (see [Best-quality backdrops](#best-quality-backdrops)) |
-| `/thumb/...` | Small thumbnail for a title, a different picture from its backdrop (same URL patterns as `/backdrop`) |
+| `/background/...` | Best-quality backdrop for a title (see [Best-quality backdrops](#best-quality-backdrops)) |
+| `/landscape-thumbs/...` | Small thumbnail for a title, a different picture from its backdrop (same URL patterns as `/background`) |
 | `/backdrops/status` | JSON: backdrop progress, resolution breakdown, disk use |
 | `/backdrops/run?token=<ADMIN_TOKEN>` | Start a backdrop pass now. Add `&force=1` to re-check every title (manual picks are kept) |
 | `/browse` | Browser page for backdrops and covers (needs `ADMIN_TOKEN` to load data) |
@@ -157,10 +157,10 @@ real size is read from the file. Titles are re-checked every
 
 **URL patterns**
 ```
-/backdrop/<tmdb_id>?type=movie|series
-/backdrop/<imdb_id>
-/backdrop/movie/<tmdb_id>
-/backdrop?tmdb_id=<id>&imdb_id=<id>&type=<type>
+/background/<tmdb_id>?type=movie|series
+/background/<imdb_id>
+/background/movie/<tmdb_id>
+/background?tmdb_id=<id>&imdb_id=<id>&type=<type>
 ```
 
 `type` matters because TMDB numbers movies and shows separately, so the same number can be a movie
@@ -170,7 +170,7 @@ Placeholders that arrive unfilled (a literal `{...}`, `undefined` and so on) are
 
 For example, in AIOMetadata's artwork override:
 ```
-https://covers.example.com/backdrop/{tmdb_id}?type={type}
+https://covers.example.com/background/{tmdb_id}?type={type}
 ```
 
 Titles that aren't in your lists return a 404 unless `BACKDROP_ON_DEMAND` is on, so the client
@@ -186,10 +186,10 @@ parallel URL.
 
 | Image | URL | Typical size |
 |---|---|---|
-| Backdrop | `/backdrop/{tmdb_id}?type={type}` | up to 4K |
-| Thumbnail | `/thumb/{tmdb_id}?type={type}` | 780px wide |
+| Backdrop | `/background/{tmdb_id}?type={type}` | up to 4K |
+| Thumbnail | `/landscape-thumbs/{tmdb_id}?type={type}` | 780px wide |
 
-The URL accepts the same forms as `/backdrop`. Use it wherever an app asks for a small landscape image.
+The URL accepts the same forms as `/background`. Use it wherever an app asks for a small landscape image.
 
 By default the thumbnail is **a different picture from the backdrop**, so a title looks different on a
 list card than on its detail page. The app picks the next-best textless image and rejects anything that
@@ -197,7 +197,7 @@ is the same picture as the backdrop (even when it comes from another source at a
 title only has one usable image, the thumbnail is that image made smaller. Set `THUMB_DIFFERENT: "false"`
 to always shrink the backdrop instead.
 
-If a thumbnail hasn't been built yet, `/thumb/...` serves the backdrop in the meantime (response header
+If a thumbnail hasn't been built yet, `/landscape-thumbs/...` serves the backdrop in the meantime (response header
 `X-Thumb-Fallback: 1`). Thumbnails need Pillow, which the Docker image includes. Without it, thumbnails
 are switched off.
 
@@ -247,7 +247,7 @@ own 48-hour clock), but never a list's cover and thumbnail apart.
 
 ### Using the images from other web apps
 
-`/cover/...`, `/cover-thumb/...`, `/backdrop/...` and `/thumb/...` send CORS headers (`Access-Control-Allow-Origin: *`), so a web
+`/collection-hero/...`, `/collection-covers/...`, `/background/...` and `/landscape-thumbs/...` send CORS headers (`Access-Control-Allow-Origin: *`), so a web
 app on another address, such as AIOStreams' web client, can load them with `fetch` or a `crossorigin` image
 without a browser error. Nothing under `/api` or `/browse` does, so the management page can't be read from
 another site. If a reverse proxy adds its own CORS headers, make sure it doesn't duplicate them.
@@ -272,5 +272,5 @@ must be lowercase.
 
 To keep `/browse` fast, the grid shows small preview copies (480 px wide, about 10 to 30 KB) of each stored
 image, not the 4K files. They are made the first time a title is shown and kept in `/data/preview/`. They are
-safe to delete and are rebuilt when needed. The compare window and the `/backdrop/...` URLs still use the
+safe to delete and are rebuilt when needed. The compare window and the `/background/...` URLs still use the
 full-size images.
