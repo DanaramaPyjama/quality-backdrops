@@ -100,6 +100,8 @@ shown again.
 - Press **Save lists** to apply your changes. A list whose key you change keeps its current cover, but its old
   address stops working.
 
+![Settings: the Lists table with tick boxes, keys, Reset key and Hero/Cover URL buttons](docs/settings-lists.png)
+
 **Import an AIOMetadata export.** The quickest way to set up your collections. In AIOMetadata, export your
 collections, then choose that file here. The app finds each folder on your server and writes its cover and hero
 addresses into the file. You see a table of what matched, then:
@@ -118,6 +120,8 @@ Every title in your lists, with its backdrop and thumbnail. Filter by title, typ
 Click a title to compare every image from TMDB, TVDB and fanart.tv. Sort them by resolution, file size, source or
 what's in use. **Use as backdrop** or **Use as thumbnail** pins your choice, so it's never replaced
 automatically. **Copy URL** gives that title's exact address.
+
+![Comparing every image for a title: the backdrop in use (green), the thumbnail in use (purple), and the other candidates](docs/titles-candidates.jpg)
 
 ### Collections
 
@@ -142,6 +146,8 @@ estimate. Everything below happens in the browser:
 | Free cover-cache space | **Purge cache** |
 
 Images you picked by hand are kept by all of these unless you say otherwise.
+
+![Maintenance: cover cache, backdrops and thumbnails, live progress, and the maintenance actions](docs/maintenance.png)
 
 ## AIOMetadata and caching
 
