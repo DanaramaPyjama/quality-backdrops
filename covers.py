@@ -1701,7 +1701,13 @@ def jf_discover_view():
     saved = {l["path"]: l for l in SETTINGS.get("jf_lists", [])}
     taken = {l["key"] for l in CFG["lists"]} | {l["key"] for l in saved.values()}
     out = []
+    sug_taken = {l["key"] for l in CFG["lists"]}
     for n in nodes:
+        sug, sbase, c = _slug(n["rel"]), _slug(n["rel"]), 2          # what the app would choose for this list
+        while sug in sug_taken:
+            sug, c = f"{sbase}-{c}", c + 1
+        sug_taken.add(sug)
+        n = dict(n, suggested=sug)
         sv = saved.get(n["path"])
         if sv:
             key = sv["key"]
@@ -1724,6 +1730,59 @@ def _rotate_many(keys):
         except Exception as ex:
             log.error("[%s] first sync failed: %s", k, ex)
 
+def _rename_list_keys(renames):
+    """A list whose key changed keeps its current cover, rotation time and stored items (nothing is re-rolled).
+    The old address stops working."""
+    moved = {}
+    with LOCK:
+        for old, new in renames.items():
+            st = STATE["lists"].pop(old, None)
+            f = LISTS / f"{old}.json"
+            data = f.read_text() if f.exists() else None
+            if f.exists():
+                f.unlink()
+            shutil.rmtree(OUT / old, ignore_errors=True)
+            moved[new] = (st, data)
+        for new, (st, data) in moved.items():
+            if st is not None:
+                STATE["lists"][new] = st
+            if data is not None:
+                (LISTS / f"{new}.json").write_text(data)
+        save_state()
+    log.info("renamed %d list key(s): %s", len(renames), ", ".join(f"{o} -> {n}" for o, n in renames.items()))
+
+def jf_remove_missing():
+    """Forget saved lists that AIOMetadata no longer has, and everything stored for them."""
+    nodes = jf_discover()
+    if not [n for n in nodes if not n.get("feed")]:
+        raise ValueError("AIOMetadata returned no lists, so nothing was removed (is the server reachable?)")
+    present = {n["path"] for n in nodes}
+    gone = [l for l in SETTINGS.get("jf_lists", []) if l["path"] not in present]
+    if not gone:
+        return {"removed": 0, "keys": []}
+    SETTINGS["jf_lists"] = [l for l in SETTINGS.get("jf_lists", []) if l["path"] in present]
+    settings_save()
+    with LOCK:
+        for l in gone:
+            st = STATE["lists"].pop(l["key"], None) or {}
+            for fn in (st.get("custom"), st.get("thumb_custom")):
+                if fn:
+                    try:
+                        (ART / fn).unlink()
+                    except OSError:
+                        pass
+            for f in (LISTS / f"{l['key']}.json",):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+            shutil.rmtree(OUT / l["key"], ignore_errors=True)
+        save_state()
+    global LIST_GEN
+    LIST_GEN += 1
+    log.info("removed %d list(s) that are no longer in AIOMetadata: %s", len(gone), ", ".join(l["key"] for l in gone))
+    return {"removed": len(gone), "keys": [l["key"] for l in gone]}
+
 def jf_save_lists(body):
     env_keys = {l["key"] for l in CFG["lists"]}
     new, used = [], set()
@@ -1740,9 +1799,14 @@ def jf_save_lists(body):
                 raise ValueError(f"the key '{key}' is used twice")
             used.add(key)
         new.append({"path": path, "key": key, "enabled": en})
+    old_keys = {l["path"]: l["key"] for l in SETTINGS.get("jf_lists", []) if l.get("enabled")}
+    renames = {old_keys[l["path"]]: l["key"] for l in new if l["enabled"] and l["path"] in old_keys and old_keys[l["path"]] != l["key"]}
     before = {l["key"] for l in SETTINGS.get("jf_lists", []) if l.get("enabled")}
     SETTINGS["jf_lists"] = new
     settings_save()
+    if renames:
+        _rename_list_keys(renames)
+        before |= set(renames.values())                   # a renamed list keeps its cover, so it is not a new list
     added = sorted(used - before)
     if added:
         threading.Thread(target=_rotate_many, args=(added,), daemon=True).start()
@@ -2475,7 +2539,11 @@ async function renderSettings() {
       <p>Tick the lists you want covers for. The <b>cover key</b> is the permanent address <code>${esc(b)}/collection-hero/&lt;key&gt;.jpg</code>. To keep an address you already use, type the same key here.
       ${st.env_lists.length ? `<br>${st.env_lists.length} list(s) come from the <code>LISTS</code> variable and aren't shown here.` : ""}</p>
       <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap"><button id="s_load" ${j.configured ? "" : "disabled"}>${S.jf.length ? "Reload lists" : "Load lists from AIOMetadata"}</button>
-        <button id="s_all" class="hide">Select all</button><button id="s_none" class="hide">Select none</button><button class="primary hide" id="s_save">Save lists</button></div>
+        <button id="s_all" class="hide">Select all</button><button id="s_none" class="hide">Select none</button>
+        <button id="s_reset" class="hide" title="Put every key back to the one the app would choose">Reset keys to suggested</button>
+        <button id="s_gone" class="hide"></button>
+        <button class="primary hide" id="s_save">Save lists</button></div>
+      <p id="s_hint" class="hide" style="margin:0 0 10px;color:var(--dim)"></p>
       <div id="s_lists"></div>
     </div>
     <div class="card wide"><h3>Import an AIOMetadata export</h3>
@@ -2491,6 +2559,15 @@ async function renderSettings() {
       <p style="margin-top:8px">For one title, open it on the Titles tab: its window has the exact backdrop and thumbnail URLs to copy.</p>
     </div>`;
   document.querySelectorAll("#swrap [data-copy]").forEach(x => x.onclick = () => copyText(x.dataset.copy));
+  $("#s_reset").onclick = () => { S.jf.forEach(l => { if (l.suggested && !l.missing) l.key = l.suggested; }); drawJf(); toast("Keys reset in the table. Press Save lists to apply them."); };
+  $("#s_gone").onclick = async () => {
+    const bt = $("#s_gone");
+    if (!bt.dataset.armed) { bt.dataset.armed = "1"; bt.textContent = "Click again to remove them for good"; setTimeout(() => { if (bt.dataset.armed) drawJf(); }, 5000); return; }
+    bt.disabled = true;
+    try { const r = await api("/api/jf_remove_missing", {}); toast(`Removed ${r.removed} list(s) and their stored covers.`); await loadJf(); setTimeout(refreshData, 500); }
+    catch (e) { toast(e.message, true); }
+    bt.disabled = false;
+  };
   $("#s_connect").onclick = async () => {
     const bt = $("#s_connect"); bt.disabled = true; $("#s_status").textContent = "Connecting...";
     try {
@@ -2573,14 +2650,20 @@ async function loadJf() {
   catch (e) { $("#s_lists").innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
 function drawJf() {
-  ["#s_all", "#s_none", "#s_save"].forEach(i => $(i).classList.remove("hide"));
+  ["#s_all", "#s_none", "#s_save", "#s_reset"].forEach(i => $(i).classList.remove("hide"));
+  const gone = S.jf.filter(l => l.missing).length;
+  $("#s_gone").classList.toggle("hide", !gone); $("#s_gone").textContent = `Remove ${gone} no longer in AIOMetadata`; $("#s_gone").dataset.armed = "";
   $("#s_lists").innerHTML = `<table class="lt">${S.jf.map((l, n) => `<tr class="${l.missing ? "miss" : ""}">
     <td style="width:28px"><input type="checkbox" data-jf="${n}" ${l.enabled ? "checked" : ""}></td>
     <td style="padding-left:${8 + (l.depth || 0) * 18}px">${esc(l.feed ? l.name + " (feed)" : l.name)}${l.missing ? ' <span class="b">no longer in AIOMetadata</span>' : ""}</td>
     <td style="width:260px"><input type="text" data-jfkey="${n}" value="${esc(l.key)}" spellcheck="false"></td>
-    <td style="width:190px;white-space:nowrap"><button class="copybtn" data-jfurl="hero:${n}" title="Full-size cover for this list">Hero URL</button> <button class="copybtn" data-jfurl="covers:${n}" title="Thumbnail for this list">Cover URL</button></td></tr>`).join("")}</table>`;
+    <td style="width:250px;white-space:nowrap">${l.suggested && l.key !== l.suggested ? `<button class="copybtn" data-jfreset="${n}" title="Use ${esc(l.suggested)}">Reset key</button> ` : ""}<button class="copybtn" data-jfurl="hero:${n}" title="Full-size cover for this list">Hero URL</button> <button class="copybtn" data-jfurl="covers:${n}" title="Thumbnail for this list">Cover URL</button></td></tr>`).join("")}</table>`;
   document.querySelectorAll("[data-jf]").forEach(x => x.onchange = () => S.jf[+x.dataset.jf].enabled = x.checked);
   document.querySelectorAll("[data-jfkey]").forEach(x => x.oninput = () => S.jf[+x.dataset.jfkey].key = x.value);
+  const changed = S.jf.filter(l => l.enabled && l.saved && l.suggested && l.key !== l.suggested && !l.missing).length;
+  const hint = $("#s_hint"); hint.classList.toggle("hide", !changed);
+  hint.textContent = changed ? `${changed} ticked list(s) use a key that is not the suggested one (shown with a Reset key button). Changing a key moves that list's cover to the new address and the old address stops working.` : "";
+  document.querySelectorAll("[data-jfreset]").forEach(x => x.onclick = () => { const l = S.jf[+x.dataset.jfreset]; l.key = l.suggested; drawJf(); });
   document.querySelectorAll("[data-jfurl]").forEach(x => x.onclick = () => {
     const [kind, n] = x.dataset.jfurl.split(":"), l = S.jf[+n], key = (l.key || "").trim();
     if (!key) { toast("Give this list a key first", true); return; }
@@ -3236,6 +3319,8 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, jf_discover_view())
             if method == "POST" and name == "aiom_import":
                 return self._json(200, aiom_import_run(body))
+            if method == "POST" and name == "jf_remove_missing":
+                return self._json(200, jf_remove_missing())
             if method == "POST" and name == "jf_lists":
                 return self._json(200, jf_save_lists(body))
             if method == "GET" and name == "progress":

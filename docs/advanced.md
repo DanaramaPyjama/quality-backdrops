@@ -18,6 +18,15 @@ Then in `/browse` > **Settings**:
 Every list is shown with a **cover key**, which is its permanent address `/collection-hero/<key>.jpg`. Keys are
 suggested from the list path (`film-watchlist`); to keep an address you already use, type the same key.
 You can also tick a whole collection (for example `Film`): its cover is then a random item from the lists you have ticked inside it (lists you did not tick are not included), so you get one URL for the collection as well as one per list. Next Up and Upcoming (the home-screen rows that aren't visible in AIOMetadata's own UI) are offered too.
+
+**Keeping the list tidy**
+- **Reset keys to suggested** (or **Reset key** on one row) puts keys back to the one the app would choose from
+  the list's path. Nothing changes until you press **Save lists**. A list whose key changes keeps its current
+  cover, rotation time and stored items, but its old address stops working, so use the import below (or the
+  Hero URL / Cover URL buttons) to update AIOMetadata afterwards.
+- **Remove N no longer in AIOMetadata** forgets saved lists whose folder has gone from your server, along with
+  their stored cover and list copy. It asks you to click twice, and refuses to do anything if the server
+  returns no lists at all (so an unreachable server can't wipe your setup).
 Only libraries visible to the user are listed.
 
 Notes:

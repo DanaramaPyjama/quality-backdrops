@@ -110,6 +110,8 @@ you won't need most of these.
 3. **Choose your lists.** Press **Load lists**, tick the lists you want, and **Save lists**. Each gets a **key**:
    its permanent cover address is `/collection-hero/<key>.jpg`. You can also tick a **collection**: its cover is a random
    title from the lists you ticked inside it. Next Up and Upcoming are offered too.
+   Lists that no longer exist in AIOMetadata can be removed with one button, and any key you've edited can be reset
+   to the suggested one.
 4. **Choose image quality.** Under **Image quality**, pick the largest backdrop and cover width, whether backdrop
    thumbnails are a different picture or the same one smaller, and whether covers get the title's logo.
 5. **Use the addresses in AIOMetadata.** The Settings tab shows copyable patterns:
