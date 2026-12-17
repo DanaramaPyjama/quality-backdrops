@@ -45,7 +45,7 @@ ENV_MAP = {
     "FANART_CLIENT_KEY": "fanart_client_key", "BACKDROP_FANART": "backdrop_fanart",
     "CACHE_MAX_MB": "cache_max_mb", "BACKDROP_MAX_MB": "backdrop_max_mb",
     "BACKDROP_CHECK_HOURS": "backdrop_check_hours", "THUMBS_ENABLED": "thumbs_enabled",
-    "BACKDROP_MAX_WIDTH": "backdrop_max_width", "COVER_MAX_WIDTH": "cover_max_width", "THUMB_WIDTH": "thumb_width", "THUMB_QUALITY": "thumb_quality", "THUMB_DIFFERENT": "thumb_different", "COVER_LOGO": "cover_logo", "THUMB_LOGO": "thumb_logo",
+    "BACKDROP_MAX_WIDTH": "backdrop_max_width", "COVER_MAX_WIDTH": "cover_max_width", "THUMB_WIDTH": "thumb_width", "THUMB_QUALITY": "thumb_quality", "THUMB_DIFFERENT": "thumb_different", "COVER_LOGO": "cover_logo", "THUMB_LOGO": "thumb_logo", "LOGO_CORNER": "logo_corner",
     "JELLYFIN_URL": "jellyfin_url", "JELLYFIN_USER": "jellyfin_user", "JELLYFIN_PASSWORD": "jellyfin_password",
 }
 
@@ -112,7 +112,10 @@ def load_config():
     cfg.setdefault("thumb_width", 780)               # thumbnail width in pixels
     cfg.setdefault("thumb_quality", 85)              # JPEG quality of thumbnails
     cfg.setdefault("thumb_logo", False)              # put the title's logo on thumbnails (collections and titles)
-    cfg.setdefault("cover_logo", False)              # put the title's logo on the full-size cover (top-right)
+    cfg.setdefault("cover_logo", False)              # put the title's logo on the full-size cover
+    cfg["logo_corner"] = str(cfg.get("logo_corner") or "top-right").strip().lower().replace("_", "-")
+    if cfg["logo_corner"] not in ("top-right", "top-left", "bottom-right", "bottom-left"):
+        cfg["logo_corner"] = "top-right"             # where every logo goes
     cfg.setdefault("thumb_different", True)          # thumbnail = a different picture than the backdrop
     cfg.setdefault("cache_seconds", 900)         # 0 = always revalidate (no-cache)
     cfg.setdefault("min_backdrop_width", 1280)
@@ -214,7 +217,8 @@ class jf_ctx:
     def __exit__(self, *a):
         _CTX.pid = self.prev
 
-OPT_ENV = {k: CFG.get(k) for k in ("backdrop_max_width", "cover_max_width", "thumb_different", "cover_logo", "thumb_logo")}   # defaults from env / config
+LOGO_CORNERS = ("top-right", "top-left", "bottom-right", "bottom-left")
+OPT_ENV = {k: CFG.get(k) for k in ("backdrop_max_width", "cover_max_width", "thumb_different", "cover_logo", "thumb_logo", "logo_corner")}   # defaults from env / config
 WIDTH_CHOICES = (0, 3840, 2560, 1920, 1280)        # 0 = no limit
 OPT_CHOICES = {"backdrop_max_width": WIDTH_CHOICES, "cover_max_width": WIDTH_CHOICES}
 
@@ -241,11 +245,15 @@ def options_save(body):
     for k in ("thumb_different", "cover_logo", "thumb_logo"):
         if k in body:
             o[k] = bool(body[k])
+    if "logo_corner" in body:
+        if body["logo_corner"] not in LOGO_CORNERS:
+            raise ValueError(f"logo_corner must be one of {list(LOGO_CORNERS)}")
+        o["logo_corner"] = body["logo_corner"]
     changed = {k: v for k, v in o.items() if CFG.get(k) != v}
     SETTINGS["options"] = o
     settings_save()
     apply_options()
-    if "thumb_logo" in changed and CFG.get("backdrops_enabled"):
+    if ("thumb_logo" in changed or "logo_corner" in changed) and CFG.get("backdrops_enabled"):
         bd_kick()                                          # title thumbnails are rebuilt with / without the logo
     return {"options": options_view(), "changed": sorted(changed)}
 
@@ -827,8 +835,9 @@ def fetch_logo(it):
 
 LOGO_V = 3                                           # bump when logo size/position rules change: rebuilds thumbnails that have one
 
-def _with_logo(data, logo_path, quality=92, thumb=False):
-    """The picture with the title's logo in the top-right corner (a badge often sits top-left) over a soft shadow.
+def _with_logo(data, logo_path, quality=92, thumb=False, corner=None):
+    """The picture with the title's logo in the chosen corner (default top-right: apps often draw a badge top-left)
+    over a soft shadow.
     Full-size covers: up to 26% of the width / 20% of the height. Thumbnails: up to 38% / 30%.
     Transparent padding around the logo is trimmed first, so the size limits apply to the visible logo."""
     im = Image.open(io.BytesIO(data)).convert("RGBA")
@@ -842,14 +851,16 @@ def _with_logo(data, logo_path, quality=92, thumb=False):
     lg = lg.resize((max(1, round(lg.width * scale)), max(1, round(lg.height * scale))), Image.Resampling.LANCZOS)
     m = round(W * 0.04)
     pad = max(4, round(W * 0.012))
-    x = W - m - lg.width
+    corner = corner or CFG.get("logo_corner") or "top-right"
+    x = W - m - lg.width if corner.endswith("right") else m
+    y = H - m - lg.height if corner.startswith("bottom") else m
     shadow = Image.new("L", (lg.width + 2 * pad, lg.height + 2 * pad), 0)
     shadow.paste(lg.getchannel("A").point(lambda a: int(a * 0.6)), (pad, pad + max(1, pad // 3)))
     shadow = shadow.filter(ImageFilter.GaussianBlur(max(1, pad / 3)))
     dark = Image.new("RGBA", shadow.size, (0, 0, 0, 255))
     dark.putalpha(shadow)
-    im.alpha_composite(dark, (x - pad, m - pad))
-    im.alpha_composite(lg, (x, m))
+    im.alpha_composite(dark, (x - pad, y - pad))
+    im.alpha_composite(lg, (x, y))
     out = io.BytesIO()
     im.convert("RGB").save(out, "JPEG", quality=int(quality), optimize=True, progressive=True)
     return out.getvalue()
@@ -863,8 +874,8 @@ def cover_outputs(key):
         return None
     if not HAVE_PIL:
         return src, src, "x"
-    tag = hashlib.sha1("|".join(str(x) for x in (st["file"], int(st.get("picked_at", 0)), bool(CFG.get("cover_logo")) and LOGO_V,
-                       CFG["thumb_width"], CFG["thumb_quality"], st.get("thumb_custom"), bool(CFG.get("thumb_logo")) and LOGO_V)).encode()).hexdigest()[:10]
+    tag = hashlib.sha1("|".join(str(x) for x in (st["file"], int(st.get("picked_at", 0)), bool(CFG.get("cover_logo")) and f"{LOGO_V}{CFG['logo_corner']}",
+                       CFG["thumb_width"], CFG["thumb_quality"], st.get("thumb_custom"), bool(CFG.get("thumb_logo")) and f"{LOGO_V}{CFG['logo_corner']}")).encode()).hexdigest()[:10]
     d = OUT / key
     full, thumb, mark = d / f"{tag}_full.jpg", d / f"{tag}_thumb.jpg", d / f"{tag}.plain"
     key_t = f"{key}/{tag}"
@@ -1331,7 +1342,8 @@ def th_needed(e):
         if th.get("pin") or th.get("bd_src") == e.get("src_id"):
             # up to date unless the logo setting changed since it was built (or the logo could not be fetched then)
             return (bool(th.get("logo_want")) != bool(CFG.get("thumb_logo"))
-                    or (bool(CFG.get("thumb_logo")) and (th.get("logo") == "retry" or th.get("logo_v") != LOGO_V)))
+                    or (bool(CFG.get("thumb_logo")) and (th.get("logo") == "retry" or th.get("logo_v") != LOGO_V
+                                                       or th.get("logo_corner") != CFG["logo_corner"])))
     return time.time() - e.get("th_try", 0) > 86400
 
 def th_build(it, src_id=None, pin=False):
@@ -1416,7 +1428,7 @@ def th_build(it, src_id=None, pin=False):
         cur["th"] = {"file": fname, "bytes": len(jpg), "width": w, "height": h, "same": same,
                      "source": (chosen or {}).get("source") or e.get("source"),
                      "src_id": (chosen or {}).get("src_id") or e.get("src_id"),
-                     "bd_src": e.get("src_id"), "checked": time.time(), "logo_want": want_logo, "logo": logo_state, "logo_v": LOGO_V,
+                     "bd_src": e.get("src_id"), "checked": time.time(), "logo_want": want_logo, "logo": logo_state, "logo_v": LOGO_V, "logo_corner": CFG["logo_corner"],
                      **({"pin": True} if pin else {})}
         _bd_store(key, cur)
     log.info("thumbnail: %s -> %dx%d, %.0f KB (%s)", it.get("title"), w, h, len(jpg) / 1024,
@@ -1575,13 +1587,20 @@ JF = _JFState()
 JF_LOCK = threading.RLock()
 JF_FOLDERS = {"BoxSet", "Folder", "CollectionFolder", "UserView", "Playlist"}
 JF_FEEDS = {"@resume": ("/UserItems/Resume", "Continue Watching"),
-            "@nextup": ("/Shows/NextUp", "Next Up"), "@upcoming": ("/Shows/Upcoming", "Upcoming")}
+            "@nextup": ("/Shows/NextUp", "Next Up"), "@upcoming": ("/Shows/Upcoming", "Upcoming"),
+            "@favorites": ("/Items", "Favorites")}
+JF_OPTIONAL_FEEDS = {"@resume": "Continue Watching", "@favorites": "Favorites"}   # offered only if the server answers
 
 def jf_feed_raw(path, limit=100):
     """The raw items of one of the built-in rows. Continue Watching is Jellyfin's Resume list: newer servers answer
     on /UserItems/Resume, older ones on /Users/<id>/Items/Resume, so the second is tried if the first is refused."""
     uid = jf_uid()
     params = {"userId": uid, "Limit": limit, "Fields": JF_FIELDS}
+    if path == "@favorites":                               # the items you marked as favourite (a watchlist)
+        params.update({"Recursive": "true", "Filters": "IsFavorite", "IncludeItemTypes": "Movie,Series"})
+        if limit > 1:
+            params["Limit"] = 500
+        return jf_get("/Items", params).get("Items", [])
     if path == "@resume":
         params["MediaTypes"] = "Video"
         try:
@@ -1683,11 +1702,11 @@ def jf_discover():
     """Every list reachable from the libraries you can see, plus Next Up and Upcoming."""
     out = []
     for p, (_, n) in JF_FEEDS.items():
-        if p == "@resume":                                 # not every Jellyfin-compatible server has Continue Watching
+        if p in JF_OPTIONAL_FEEDS:                         # not every Jellyfin-compatible server has these
             try:
                 jf_feed_raw(p, 1)
             except Exception as ex:                         # optional row: never let it break the discovery
-                log.info("this server has no Continue Watching list (%s); not offering it", ex)
+                log.info("this server has no %s list (%s); not offering it", n, ex)
                 continue
         out.append({"path": p, "name": n, "rel": p, "depth": 0, "feed": True})
 
@@ -2687,7 +2706,7 @@ async function load() {
     if (S.bdOn) {
       const d = await api("/api/titles");
       S.all = d.titles;
-      const feedRank = k => { const m = /:@(resume|nextup|upcoming)$/.exec((S.lists.find(l => l.key === k) || {}).source || ""); return m ? ["resume", "nextup", "upcoming"].indexOf(m[1]) : 9; };
+      const feedRank = k => { const m = /:@(resume|nextup|upcoming|favorites)$/.exec((S.lists.find(l => l.key === k) || {}).source || ""); return m ? ["resume", "nextup", "upcoming", "favorites"].indexOf(m[1]) : 9; };
       const lists = [...new Set(S.all.flatMap(t => t.lists))].sort((a, b) => feedRank(a) - feedRank(b) || a.localeCompare(b));
       $("#flist").innerHTML = '<option value="">All lists</option>' + lists.map(l => `<option>${esc(l)}</option>`).join("");
     } else { S.all = []; S.tab = "c"; }
@@ -2747,8 +2766,9 @@ async function renderSettings() {
       <label class="chk" style="display:block"><input type="radio" name="o_th" value="1" ${st.options.thumb_different ? "checked" : ""}> A different picture from the backdrop, so the two look distinct</label>
       <label class="chk" style="display:block"><input type="radio" name="o_th" value="0" ${st.options.thumb_different ? "" : "checked"}> The same picture as the backdrop, just smaller</label>
       <label style="margin:12px 0 4px">Logos</label>
-      <label class="chk" style="display:block"><input type="checkbox" id="o_logo" ${st.options.cover_logo ? "checked" : ""}> On the full-size collection cover (top-right corner)</label>
-      <label class="chk" style="display:block"><input type="checkbox" id="o_thlogo" ${st.options.thumb_logo ? "checked" : ""}> On thumbnails, for both collections and titles (top-right corner)</label>
+      <label class="chk" style="display:block"><input type="checkbox" id="o_logo" ${st.options.cover_logo ? "checked" : ""}> On the full-size collection cover</label>
+      <label class="chk" style="display:block"><input type="checkbox" id="o_thlogo" ${st.options.thumb_logo ? "checked" : ""}> On thumbnails, for both collections and titles</label>
+      <label style="margin-top:8px">Corner for every logo <select id="o_corner">${[["top-right", "Top right"], ["top-left", "Top left"], ["bottom-right", "Bottom right"], ["bottom-left", "Bottom left"]].map(([v, t]) => `<option value="${v}" ${st.options.logo_corner === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>
       <p style="margin:4px 0 0">Every collection cover also has a thumbnail, made from the same pick so the two always change together. It is the same picture, smaller. To use a different image of that title as the thumbnail, open the list on the Collections tab and choose one. The logo comes from TMDB; titles without one just get the plain picture. Title backgrounds never get a logo.</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px"><button id="o_recheck" ${S.bdOn ? "" : "disabled"}>Apply to stored backdrops (re-check)</button>
         <button id="o_rebuild" ${S.bdOn && st.thumbs_ok ? "" : "disabled"}>Apply to thumbnails (rebuild)</button></div>
@@ -2859,13 +2879,13 @@ async function renderSettings() {
   const saveOpts = async () => {
     try {
       const r = await api("/api/options", {backdrop_max_width: +$("#o_bd").value, cover_max_width: +$("#o_cv").value,
-        thumb_different: document.querySelector("input[name=o_th]:checked").value === "1", cover_logo: $("#o_logo").checked, thumb_logo: $("#o_thlogo").checked});
+        thumb_different: document.querySelector("input[name=o_th]:checked").value === "1", cover_logo: $("#o_logo").checked, thumb_logo: $("#o_thlogo").checked, logo_corner: $("#o_corner").value});
       toast(r.changed.length ? "Saved. Applies to new downloads; use the buttons to update stored images." : "Saved.");
     } catch (e) { toast(e.message, true); }
   };
   $("#o_bd").onchange = $("#o_cv").onchange = saveOpts;
   document.querySelectorAll("input[name=o_th]").forEach(x => x.onchange = saveOpts);
-  $("#o_logo").onchange = $("#o_thlogo").onchange = saveOpts;
+  $("#o_logo").onchange = $("#o_thlogo").onchange = $("#o_corner").onchange = saveOpts;
   $("#o_recheck").onclick = async () => { try { toast((await api("/api/maint", {action: "recheck_backdrops"})).message); } catch (e) { toast(e.message, true); } };
   $("#o_rebuild").onclick = async () => { try { toast((await api("/api/maint", {action: "rebuild_thumbs"})).message); } catch (e) { toast(e.message, true); } };
   $("#s_load").onclick = loadJf;

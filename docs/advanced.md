@@ -60,7 +60,9 @@ you won't need most of these. Every setting is listed in full under [All variabl
 | `COVER_MAX_WIDTH` | 1280 | Largest cover width, same choices; `0` = original (also in Settings) |
 | `THUMBS_ENABLED` | true | Make small thumbnails at `/landscape-thumbs/...` |
 | `THUMB_DIFFERENT` | true | Backdrop thumbnail is a different picture from the backdrop; `false` = same, smaller (also in Settings) |
-| `COVER_LOGO` | false | Put the title's logo in the top-right corner of the full-size cover (also in Settings) |
+| `COVER_LOGO` | false | Put the title's logo on the full-size cover (also in Settings) |
+| `THUMB_LOGO` | false | Put the title's logo on collection and title thumbnails (also in Settings) |
+| `LOGO_CORNER` | top-right | Corner for every logo: `top-right`, `top-left`, `bottom-right`, `bottom-left` (also in Settings) |
 | `THUMB_WIDTH` / `THUMB_QUALITY` | 780 / 85 | Thumbnail size and JPEG quality |
 | `CACHE_SECONDS` | 900 | How long apps may cache a cover. `0` = always check for a new one |
 | `BACKDROP_CACHE_SECONDS` | 86400 | How long apps may cache a backdrop |
@@ -144,14 +146,15 @@ with `#` are ignored.
 
 The key becomes the cover URL: `http://<host>:8099/collection-hero/<key>.jpg`
 
-### Continue Watching, Next Up and Upcoming
+### Continue Watching, Next Up, Upcoming and Favorites
 
-With an AIOMetadata (Jellyfin) connection, three built-in rows are offered at the top of the Lists table in
+With an AIOMetadata (Jellyfin) connection, four built-in rows are offered at the top of the Lists table in
 Settings: **Continue Watching** (Jellyfin's Resume list, `/UserItems/Resume`, or `/Users/<id>/Items/Resume` on
-older servers), **Next Up** (`/Shows/NextUp`) and **Upcoming** (`/Shows/Upcoming`). Continue Watching is only
-offered when the server answers on one of those two addresses. Episodes become their show, so each row is a list of
-shows and movies. Their suggested keys are `resume`, `nextup` and `upcoming`. In the Titles tab's list filter these
-three are always listed first, in that order.
+older servers), **Next Up** (`/Shows/NextUp`), **Upcoming** (`/Shows/Upcoming`) and **Favorites** (the movies and series marked
+as favourites: `/Items?Filters=IsFavorite`, up to 500). Continue Watching and Favorites are only offered when the
+server answers. Episodes become their show, so each row is a list of shows and movies. Their suggested keys are
+`resume`, `nextup`, `upcoming` and `favorites`. In the Titles tab's list filter these four are always listed first,
+in that order. Jellyfin has no separate "watchlist" endpoint, and favourites are its closest equivalent.
 
 A `LISTS` entry can also point at your MDBList account feeds. These use your API key, so they
 contain *your* shows:
@@ -203,7 +206,8 @@ Environment variables override the file.
 | `THUMB_WIDTH` | 780 | Thumbnail width in pixels |
 | `THUMB_QUALITY` | 85 | Thumbnail JPEG quality |
 | `THUMB_DIFFERENT` | true | Backdrop thumbnail is a different picture from the backdrop. `false` just shrinks the backdrop. Also in the Settings tab. (Cover thumbnails are always the same picture; see [Covers](#covers-thumbnails-and-logos)) |
-| `COVER_LOGO` | false | Put the title's logo in the top-right corner of the full-size collection cover. Also in the Settings tab |
+| `COVER_LOGO` | false | Put the title's logo on the full-size collection cover. Also in the Settings tab |
+| `LOGO_CORNER` | top-right | Which corner every logo goes in: `top-right`, `top-left`, `bottom-right` or `bottom-left`. Also in the Settings tab |
 | `THUMB_LOGO` | false | Put the title's logo on thumbnails, for both collections (`/collection-covers/`) and titles (`/landscape-thumbs/`). Never on `/background/`. Also in the Settings tab |
 | `BACKDROP_FANART` | true | Use fanart.tv when `FANART_API_KEY` is set |
 | `BACKDROP_TVDB_MOVIES` | true | Movies: also compare TVDB artwork (found through the IMDb id) |
@@ -346,13 +350,13 @@ own 48-hour clock), but never a list's cover and thumbnail apart.
   current cover and press **Use as thumbnail** on another image. It lasts until the cover changes to another
   title (or you press **Thumbnail: same as cover**), so the two never show different titles.
   There is no global "different thumbnail" setting for covers, on purpose.
-- **Logo (`COVER_LOGO`):** the full-size cover gets the title's logo in the top-right corner (apps often draw a badge top-left), over a soft
+- **Logo (`COVER_LOGO`):** the full-size cover gets the title's logo in the corner set by `LOGO_CORNER` (default top-right, because apps often draw a badge top-left), over a soft
   shadow so it stays readable on bright pictures. The logo is taken from TMDB (English first, then textless,
   PNG only) and kept in `/data/logos/`. The logo is at most 26% of the width and 20% of the height (its transparent
   padding is trimmed first). Titles with
   no logo get the plain picture, and the next look for one happens after 3 days.
 - **Logo on thumbnails (`THUMB_LOGO`):** the same logo on collection thumbnails and on title thumbnails, in the
-  same top-right corner and larger than on the full-size cover: at most 38% of the
+  same corner (`LOGO_CORNER`) and larger than on the full-size cover: at most 38% of the
   width and 30% of the height. The transparent padding many TMDB logos have is trimmed before sizing, so a logo that
   looks small no longer stays small. Thumbnails built with an earlier layout are rebuilt automatically. Title backgrounds (`/background/`) never get one. Switching it rebuilds title thumbnails in the
   background using the same picture each already has (hand-picked thumbnails stay hand-picked). If TMDB can't be

@@ -8,6 +8,10 @@
 <summary><strong>Changelog</strong></summary>
 
 **17 December 2026**
+- **Favorites:** a fourth built-in row, the titles marked as favourites on your server, so a watchlist of favourites gets
+  its own list, keys and covers.
+- **Choose the logo corner:** one setting for every logo: top-right (default), top-left, bottom-right or bottom-left.
+  Changing it rebuilds covers and thumbnails that carry a logo.
 - **Logos always top-right:** the logo on the full-size collection cover now sits in the top-right corner too, like thumbnails.
   Covers and thumbnails that have a logo are rebuilt automatically.
 - **Continue Watching:** a third built-in row next to Next Up and Upcoming. The three are listed first in the Titles tab's
@@ -20,7 +24,7 @@
 - **Profiles:** connect more than one AIOMetadata address (its own login, lists and keys). Everything else is shared.
 - **JSON import and export:** choose an AIOMetadata collections export and the app fills in every cover and hero address, ready to import back.
 - **Collection thumbnails:** every collection cover now has a thumbnail made from the same pick, so the two always change together.
-- **Optional title logo** in the top-right corner of the full-size collection cover.
+- **Optional title logo** on the full-size collection cover and on thumbnails, in the corner you choose.
 - **Keys:** *Reset keys to suggested* (a list keeps its cover when its key changes) and *Remove lists that are no longer in AIOMetadata*.
 - **Hero URL / Cover URL buttons** on every list in Settings.
 - **New addresses** (the old ones no longer work): `/collection-hero/<key>.jpg`, `/collection-covers/<key>.jpg`, `/background/...`, `/landscape-thumbs/...`. The title patterns now include the IMDb and TVDB ids.
@@ -84,15 +88,17 @@ shown again.
   limit. Changes apply to images fetched from now on; the buttons below the settings update what's already stored.
 - **Title thumbnails:** either a different picture from the backdrop (so a title looks different in a row and on
   its page), or the same picture made smaller.
-- **Logos:** optionally put the title's logo in the top-right corner of the full-size collection cover, and/or of
-  thumbnails (both collection thumbnails and title thumbnails). It's always top-right, so it doesn't clash with the
-  badge some apps draw top-left. Titles without a logo get the plain picture, and title backgrounds never get a logo. Turning the thumbnail option on or off rebuilds the thumbnails you already
+- **Logos:** optionally put the title's logo on the full-size collection cover, and/or on thumbnails (both collection
+  thumbnails and title thumbnails). Pick the corner it goes in: top-right (the default, so it doesn't clash with the
+  badge some apps draw top-left), top-left, bottom-right or bottom-left. One corner setting applies to every logo.
+  Titles without a logo get the plain picture, and title backgrounds never get a logo. Turning the thumbnail option on or off rebuilds the thumbnails you already
   have, keeping the same pictures (and any you picked by hand).
 
 **Lists.** Press **Load lists** to read your collections and lists from AIOMetadata.
 - Tick the lists you want. Tick a collection too and its cover is picked from the lists you ticked inside it.
-  Three built-in rows are offered as well, at the top of the table: **Continue Watching**, **Next Up** and
-  **Upcoming** (the home-screen rows). In the Titles tab's list filter they are listed first, in that order.
+  Four built-in rows are offered as well, at the top of the table: **Continue Watching**, **Next Up**, **Upcoming**
+  (the home-screen rows) and **Favorites** (the titles you've marked as favourites, which works as a watchlist). In
+  the Titles tab's list filter they are listed first, in that order.
 - Each list has a **key**, which is the permanent part of its address. It's suggested for you; change it only if
   you want to keep an address you already use. **Reset key** (or **Reset keys to suggested**) puts keys back to
   the suggested ones.
