@@ -174,6 +174,45 @@ def settings_save():
         tmp.write_text(json.dumps(SETTINGS, indent=1))
         os.replace(tmp, SETTINGS_FILE)
 
+# ---- profiles: each one is a separate AIOMetadata configuration (its own Jellyfin address, login, lists and keys).
+# Titles, backdrops and the image settings are shared. Keys stay unique across profiles, so every address is /<kind>/<key>.jpg.
+DEFAULT_PID = "default"
+_CTX = threading.local()
+
+def _profiles_migrate():
+    if isinstance(SETTINGS.get("profiles"), list) and SETTINGS["profiles"]:
+        return False
+    SETTINGS["profiles"] = [{"id": DEFAULT_PID, "name": "Default", "jellyfin": SETTINGS.pop("jellyfin", None) or {},
+                             "jf_lists": SETTINGS.pop("jf_lists", None) or []}]
+    return True
+if _profiles_migrate():
+    settings_save()
+
+def _cur_pid():
+    return getattr(_CTX, "pid", None) or DEFAULT_PID
+
+def get_profile(pid=None):
+    pid = pid or _cur_pid()
+    for p in SETTINGS["profiles"]:
+        if p["id"] == pid:
+            p.setdefault("jf_lists", [])
+            p.setdefault("jellyfin", {})
+            return p
+    raise KeyError(f"unknown profile '{pid}'")
+
+class jf_ctx:
+    """`with jf_ctx(profile_id):` makes every Jellyfin call below use that profile's connection and lists."""
+    def __init__(self, pid):
+        self.pid = pid or None
+    def __enter__(self):
+        if self.pid:
+            get_profile(self.pid)
+        self.prev = getattr(_CTX, "pid", None)
+        _CTX.pid = self.pid or DEFAULT_PID
+        return self
+    def __exit__(self, *a):
+        _CTX.pid = self.prev
+
 OPT_ENV = {k: CFG.get(k) for k in ("backdrop_max_width", "cover_max_width", "thumb_different", "cover_logo")}   # defaults from env / config
 WIDTH_CHOICES = (0, 3840, 2560, 1920, 1280)        # 0 = no limit
 OPT_CHOICES = {"backdrop_max_width": WIDTH_CHOICES, "cover_max_width": WIDTH_CHOICES}
@@ -576,9 +615,11 @@ def fetch_art(it):
 # --------------------------------------------------------------------------- lists
 def list_defs():
     out = {l["key"]: l for l in CFG["lists"]}                    # LISTS env / config.json win on a clash
-    for l in SETTINGS.get("jf_lists", []):
-        if l.get("enabled") and l["key"] not in out:
-            out[l["key"]] = {"key": l["key"], "source": "jellyfin:" + l["path"]}
+    for p in SETTINGS["profiles"]:
+        pre = "jellyfin:" if p["id"] == DEFAULT_PID else f"jellyfin@{p['id']}:"
+        for l in p.get("jf_lists", []):
+            if l.get("enabled") and l["key"] not in out:
+                out[l["key"]] = {"key": l["key"], "source": pre + l["path"], "profile": p["id"]}
     return out
 
 def load_items(key):
@@ -593,7 +634,12 @@ def sync_list(key):
     global LIST_GEN
     PROG["sync"] = {"state": "running", "current": key, "since": time.time(), "last": PROG["sync"].get("last")}
     try:
-        items = jf_items(src[len("jellyfin:"):]) if src.startswith("jellyfin:") else mdblist_items(src)
+        m = re.match(r"jellyfin(?:@([a-z0-9_-]+))?:(.*)\Z", src, re.S)
+        if m:
+            with jf_ctx(m.group(1)):
+                items = jf_items(m.group(2))
+        else:
+            items = mdblist_items(src)
     except Exception:
         PROG["sync"] = {"state": "idle", "last": {"key": key, "at": time.time(), "error": True, "n": 0}}
         raise
@@ -1463,7 +1509,18 @@ def bd_unpin(it):
 
 # ---- Jellyfin / AIOMetadata as a list source. Everything is read-only.
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-JF = {"token": None, "uid": None, "user": None, "hidden": set(), "sig": None}
+JF_STATES = {}
+
+class _JFState:
+    """The login state (token, user id...) of the profile the current thread is working for."""
+    @staticmethod
+    def _d():
+        return JF_STATES.setdefault(_cur_pid(), {"token": None, "uid": None, "user": None, "hidden": set(), "sig": None})
+    def __getitem__(self, k):
+        return self._d()[k]
+    def update(self, **kw):
+        self._d().update(kw)
+JF = _JFState()
 JF_LOCK = threading.RLock()
 JF_FOLDERS = {"BoxSet", "Folder", "CollectionFolder", "UserView", "Playlist"}
 JF_FEEDS = {"@nextup": ("/Shows/NextUp", "Next Up"), "@upcoming": ("/Shows/Upcoming", "Upcoming")}
@@ -1474,10 +1531,12 @@ def _jn(x):
     return str(x or "").replace("-", "").lower()
 
 def jf_conf():
-    s = SETTINGS.get("jellyfin") or {}
-    return {"url": (s.get("url") or CFG.get("jellyfin_url") or "").strip().rstrip("/"),
-            "user": s.get("user") or CFG.get("jellyfin_user") or "",
-            "password": s.get("password") or CFG.get("jellyfin_password") or ""}
+    p = get_profile()
+    s = p.get("jellyfin") or {}
+    env = p["id"] == DEFAULT_PID                       # the JELLYFIN_* variables belong to the default profile
+    return {"url": (s.get("url") or (CFG.get("jellyfin_url") if env else "") or "").strip().rstrip("/"),
+            "user": s.get("user") or (CFG.get("jellyfin_user") if env else "") or "",
+            "password": s.get("password") or (CFG.get("jellyfin_password") if env else "") or ""}
 
 def _jf_headers(conf, token=None):
     dev = hashlib.sha1((conf["url"] + conf["user"]).encode()).hexdigest()[:16]
@@ -1632,7 +1691,7 @@ def _jf_item(i, kind):
     return it
 
 def _jf_enabled_paths():
-    return [str(l.get("path") or "").strip("/").lower() for l in SETTINGS.get("jf_lists", []) if l.get("enabled")]
+    return [str(l.get("path") or "").strip("/").lower() for l in get_profile()["jf_lists"] if l.get("enabled")]
 
 def _jf_is_enabled(path, enabled):
     p = path.strip("/").lower()
@@ -1684,37 +1743,50 @@ def _slug(t):
     return re.sub(r"[^a-z0-9]+", "-", t.lower()).strip("-") or "list"
 
 def jf_connect(body):
-    cur = SETTINGS.get("jellyfin") or {}
+    cur = get_profile().get("jellyfin") or {}
     conf = {"url": str(body.get("url") or "").strip().rstrip("/"), "user": str(body.get("user") or "").strip(),
-            "password": body.get("password") or cur.get("password") or CFG.get("jellyfin_password") or ""}
+            "password": body.get("password") or cur.get("password") or (CFG.get("jellyfin_password") if _cur_pid() == DEFAULT_PID else "") or ""}
     if not conf["url"].startswith(("http://", "https://")):
         raise ValueError("the URL must start with http:// or https://")
     if not conf["user"]:
         raise ValueError("a username is required")
     info = jf_login(conf)
-    SETTINGS["jellyfin"] = conf
+    get_profile()["jellyfin"] = conf
     settings_save()
     return info
 
+def _suggest_key(pid, rel, taken):
+    """The key the app would choose for a list: its path as a slug, with the profile name in front for
+    every profile except the default one, and a number added if it is already taken."""
+    base = (_slug(rel) if pid == DEFAULT_PID else _slug(f"{pid} {rel}"))[:64].strip("-") or "list"
+    key, c = base, 2
+    while key in taken:
+        suf = f"-{c}"
+        key, c = base[:64 - len(suf)].rstrip("-") + suf, c + 1
+    return key
+
+def _other_keys(pid=None):
+    """Keys that belong to the other profiles (a key can only be used once across all of them)."""
+    pid = pid or _cur_pid()
+    return {l["key"] for p in SETTINGS["profiles"] if p["id"] != pid for l in p.get("jf_lists", [])}
+
 def jf_discover_view():
+    pid = _cur_pid()
     nodes = jf_discover()
-    saved = {l["path"]: l for l in SETTINGS.get("jf_lists", [])}
-    taken = {l["key"] for l in CFG["lists"]} | {l["key"] for l in saved.values()}
+    saved = {l["path"]: l for l in get_profile()["jf_lists"]}
+    others = {l["key"] for l in CFG["lists"]} | _other_keys()
+    taken = others | {l["key"] for l in saved.values()}
+    sug_taken = set(others)
     out = []
-    sug_taken = {l["key"] for l in CFG["lists"]}
     for n in nodes:
-        sug, sbase, c = _slug(n["rel"]), _slug(n["rel"]), 2          # what the app would choose for this list
-        while sug in sug_taken:
-            sug, c = f"{sbase}-{c}", c + 1
+        sug = _suggest_key(pid, n["rel"], sug_taken)               # what the app would choose for this list
         sug_taken.add(sug)
         n = dict(n, suggested=sug)
         sv = saved.get(n["path"])
         if sv:
             key = sv["key"]
         else:
-            key, base, c = _slug(n["rel"]), _slug(n["rel"]), 2
-            while key in taken:
-                key, c = f"{base}-{c}", c + 1
+            key = _suggest_key(pid, n["rel"], taken)
             taken.add(key)
         out.append(dict(n, key=key, enabled=bool(sv and sv.get("enabled")), saved=bool(sv)))
     present = {n["path"] for n in nodes}
@@ -1751,40 +1823,95 @@ def _rename_list_keys(renames):
         save_state()
     log.info("renamed %d list key(s): %s", len(renames), ", ".join(f"{o} -> {n}" for o, n in renames.items()))
 
+def _forget_list(key):
+    """Delete everything stored for one list key: its cover state, list copy, hand-picked files and built images."""
+    st = STATE["lists"].pop(key, None) or {}
+    for fn in (st.get("custom"), st.get("thumb_custom")):
+        if fn:
+            try:
+                (ART / fn).unlink()
+            except OSError:
+                pass
+    try:
+        (LISTS / f"{key}.json").unlink()
+    except OSError:
+        pass
+    shutil.rmtree(OUT / key, ignore_errors=True)
+
 def jf_remove_missing():
     """Forget saved lists that AIOMetadata no longer has, and everything stored for them."""
     nodes = jf_discover()
     if not [n for n in nodes if not n.get("feed")]:
         raise ValueError("AIOMetadata returned no lists, so nothing was removed (is the server reachable?)")
     present = {n["path"] for n in nodes}
-    gone = [l for l in SETTINGS.get("jf_lists", []) if l["path"] not in present]
+    prof = get_profile()
+    gone = [l for l in prof["jf_lists"] if l["path"] not in present]
     if not gone:
         return {"removed": 0, "keys": []}
-    SETTINGS["jf_lists"] = [l for l in SETTINGS.get("jf_lists", []) if l["path"] in present]
+    prof["jf_lists"] = [l for l in prof["jf_lists"] if l["path"] in present]
     settings_save()
     with LOCK:
         for l in gone:
-            st = STATE["lists"].pop(l["key"], None) or {}
-            for fn in (st.get("custom"), st.get("thumb_custom")):
-                if fn:
-                    try:
-                        (ART / fn).unlink()
-                    except OSError:
-                        pass
-            for f in (LISTS / f"{l['key']}.json",):
-                try:
-                    f.unlink()
-                except OSError:
-                    pass
-            shutil.rmtree(OUT / l["key"], ignore_errors=True)
+            _forget_list(l["key"])
         save_state()
     global LIST_GEN
     LIST_GEN += 1
     log.info("removed %d list(s) that are no longer in AIOMetadata: %s", len(gone), ", ".join(l["key"] for l in gone))
     return {"removed": len(gone), "keys": [l["key"] for l in gone]}
 
+def profiles_view():
+    out = []
+    for p in SETTINGS["profiles"]:
+        with jf_ctx(p["id"]):
+            c = jf_conf()
+        out.append({"id": p["id"], "name": p.get("name") or p["id"], "configured": bool(c["url"] and c["user"]),
+                    "lists": sum(1 for l in p.get("jf_lists", []) if l.get("enabled")), "default": p["id"] == DEFAULT_PID})
+    return out
+
+def _clean_profile_name(name):
+    name = re.sub(r"\s+", " ", str(name or "")).strip()
+    if not name or len(name) > 40:
+        raise ValueError("give the profile a name of 1 to 40 characters")
+    return name
+
+def profile_add(name):
+    name = _clean_profile_name(name)
+    ids = {p["id"] for p in SETTINGS["profiles"]}
+    base = _slug(name)[:24].strip("-") or "profile"
+    pid, c = base, 2
+    while pid in ids or pid == DEFAULT_PID:
+        pid, c = f"{base}-{c}", c + 1
+    SETTINGS["profiles"].append({"id": pid, "name": name, "jellyfin": {}, "jf_lists": []})
+    settings_save()
+    log.info("profile added: %s (%s)", name, pid)
+    return {"id": pid, "profiles": profiles_view()}
+
+def profile_rename(pid, name):
+    get_profile(pid)["name"] = _clean_profile_name(name)
+    settings_save()
+    return {"profiles": profiles_view()}
+
+def profile_delete(pid):
+    if pid == DEFAULT_PID:
+        raise ValueError("the default profile can't be deleted")
+    prof = get_profile(pid)
+    keys = [l["key"] for l in prof.get("jf_lists", [])]
+    SETTINGS["profiles"] = [p for p in SETTINGS["profiles"] if p["id"] != pid]
+    settings_save()
+    with LOCK:
+        for k in keys:
+            _forget_list(k)
+        save_state()
+    JF_STATES.pop(pid, None)
+    global LIST_GEN
+    LIST_GEN += 1
+    log.info("profile deleted: %s (%d lists forgotten)", pid, len(keys))
+    return {"removed_lists": sum(1 for l in prof.get("jf_lists", []) if l.get("enabled")), "profiles": profiles_view()}
+
 def jf_save_lists(body):
+    prof = get_profile()
     env_keys = {l["key"] for l in CFG["lists"]}
+    other_keys = _other_keys()
     new, used = [], set()
     for l in body.get("lists") or []:
         path, key, en = str(l.get("path") or "").strip(), str(l.get("key") or "").strip().lower(), bool(l.get("enabled"))
@@ -1795,14 +1922,16 @@ def jf_save_lists(body):
         if en:
             if key in env_keys:
                 raise ValueError(f"the key '{key}' is already used by the LISTS variable")
+            if key in other_keys:
+                raise ValueError(f"the key '{key}' is already used by another profile")
             if key in used:
                 raise ValueError(f"the key '{key}' is used twice")
             used.add(key)
         new.append({"path": path, "key": key, "enabled": en})
-    old_keys = {l["path"]: l["key"] for l in SETTINGS.get("jf_lists", []) if l.get("enabled")}
+    old_keys = {l["path"]: l["key"] for l in prof["jf_lists"] if l.get("enabled")}
     renames = {old_keys[l["path"]]: l["key"] for l in new if l["enabled"] and l["path"] in old_keys and old_keys[l["path"]] != l["key"]}
-    before = {l["key"] for l in SETTINGS.get("jf_lists", []) if l.get("enabled")}
-    SETTINGS["jf_lists"] = new
+    before = {l["key"] for l in prof["jf_lists"] if l.get("enabled")}
+    prof["jf_lists"] = new
     settings_save()
     if renames:
         _rename_list_keys(renames)
@@ -1816,7 +1945,7 @@ def jf_save_lists(body):
 def _norm_name(t):
     return re.sub(r"\s+", " ", str(t or "").strip()).lower()
 
-def aiom_import(text, base, mode="all", discovered=None):
+def aiom_import(text, base, mode="all", discovered=None, other_keys=(), pid=DEFAULT_PID):
     """Read an AIOMetadata 'collections' export and return it with this app's cover (thumbnail) and hero
     (full size) address set on every folder. Nothing is stored. `discovered` are the rows from jf_discover_view().
     mode 'all' replaces every address; 'empty' only fills empty ones and ones that already point at this app."""
@@ -1837,7 +1966,7 @@ def aiom_import(text, base, mode="all", discovered=None):
     for r in discovered or []:
         if not r.get("feed") and not r.get("missing"):
             found.setdefault(_norm_name(r.get("rel")), r)
-    used = {l["key"] for l in CFG["lists"]}
+    used = {l["key"] for l in CFG["lists"]} | set(other_keys)
     rows, counts = [], {"folders": 0, "matched": 0, "updated": 0, "kept": 0}
 
     def put(f, field, new):
@@ -1864,9 +1993,7 @@ def aiom_import(text, base, mode="all", discovered=None):
             else:
                 if row:
                     note = "another folder has the same name at this level"
-                base_key, key, c = _slug(rel), _slug(rel), 2
-                while key in used or key in {r["key"] for r in found.values()}:
-                    key, c = f"{base_key}-{c}", c + 1
+                key = _suggest_key(pid, rel, used | {r["key"] for r in found.values()})
                 matched = False
             used.add(key)
             counts["folders"] += 1
@@ -1890,7 +2017,8 @@ def aiom_import_run(body):
     except Exception as ex:
         log.warning("import: could not read your AIOMetadata server: %s", ex)
         disc = []
-    res = aiom_import(text, body.get("base") or CFG["base_url"], str(body.get("mode") or "all"), disc)
+    res = aiom_import(text, body.get("base") or CFG["base_url"], str(body.get("mode") or "all"), disc,
+                      other_keys=_other_keys(), pid=_cur_pid())
     if body.get("tick"):
         want = {r["key"] for r in res["rows"] if r["matched"]}
         lists = [{"path": r["path"], "key": r["key"], "enabled": bool(r.get("enabled")) or r["key"] in want}
@@ -1901,9 +2029,9 @@ def aiom_import_run(body):
 
 def settings_view():
     c = jf_conf()
-    return {"jellyfin": {"url": c["url"], "user": c["user"], "has_password": bool(c["password"]),
+    return {"profile": _cur_pid(), "profiles": profiles_view(), "jellyfin": {"url": c["url"], "user": c["user"], "has_password": bool(c["password"]),
                          "configured": bool(c["url"] and c["user"])},
-            "lists": SETTINGS.get("jf_lists", []), "env_lists": [l["key"] for l in CFG["lists"]],
+            "lists": get_profile()["jf_lists"], "env_lists": [l["key"] for l in CFG["lists"]],
             "base_url": CFG["base_url"], "mdblist": bool(CFG.get("mdblist_api_key")),
             "options": options_view(), "choices": OPT_CHOICES, "thumbs_ok": thumbs_ok()}
 
@@ -2011,7 +2139,9 @@ def cover_unpin(listkey):
 
 def cover_row(k):
     st = STATE["lists"].get(k, {})
-    return {"key": k, "source": list_defs()[k]["source"], "count": len(load_items(k)),
+    pid = list_defs()[k].get("profile")
+    pname = next((p.get("name") for p in SETTINGS["profiles"] if p["id"] == pid), None) if pid else None
+    return {"key": k, "source": list_defs()[k]["source"], "profile": pname, "count": len(load_items(k)),
             "title": st.get("title"), "year": st.get("year"), "item_key": st.get("item_key"),
             "pinned": bool(st.get("pin")), "picked_at": st.get("picked_at"),
             "thumb_custom": bool(st.get("thumb_custom")), "thumbs": HAVE_PIL, "logo": bool(CFG.get("cover_logo")),
@@ -2405,7 +2535,8 @@ table.lt tr.miss td{opacity:.55}
 <div id="toast"></div>
 
 <script>
-const S = {token: sessionStorage.getItem("cr_token") || "", all: [], page: 0, per: 24, cur: null, tab: "b", lists: [], hours: 0, bdOn: true, mode: null, base: location.origin, sort: JSON.parse(sessionStorage.getItem("cr_sort") || '{"by":"best","dir":"desc"}'), jf: []};
+const S = {token: sessionStorage.getItem("cr_token") || "", all: [], page: 0, per: 24, cur: null, tab: "b", lists: [], hours: 0, bdOn: true, mode: null, base: location.origin, sort: JSON.parse(sessionStorage.getItem("cr_sort") || '{"by":"best","dir":"desc"}'), jf: [], profile: sessionStorage.getItem("qb_profile") || "default"};
+const PQ = () => "?profile=" + encodeURIComponent(S.profile || "default");
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const tier = w => !w ? "none" : w >= 3800 ? "4k" : w >= 2500 ? "1440" : w >= 1900 ? "1080" : "low";
@@ -2509,10 +2640,23 @@ function wopts(cur) {
 async function renderSettings() {
   $("#count").textContent = "";
   let st;
-  try { st = await api("/api/settings"); S.settings = st; } catch (e) { $("#swrap").innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
-  const j = st.jellyfin, b = S.base;
+  try { st = await api("/api/settings" + PQ()); S.settings = st; }
+  catch (e) {
+    if (/unknown profile/.test(e.message) && S.profile !== "default") { S.profile = "default"; sessionStorage.setItem("qb_profile", "default"); return renderSettings(); }
+    $("#swrap").innerHTML = `<p class="err">${esc(e.message)}</p>`; return;
+  }
+  const j = st.jellyfin, b = S.base, many = st.profiles.length > 1, pname = (st.profiles.find(p => p.id === st.profile) || {}).name || "";
   $("#swrap").innerHTML = `
-    <div class="card wide form"><h3>AIOMetadata (Jellyfin)</h3>
+    <div class="card wide form"><h3>Profile</h3>
+      <p>A profile is a separate AIOMetadata address with its own login and its own lists. Use one per person or per AIOMetadata configuration. Backdrops, thumbnails and the image settings are shared, and a list key can only be used once across all profiles (other profiles' keys start with the profile name).</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <select id="p_sel">${st.profiles.map(p => `<option value="${esc(p.id)}" ${p.id === st.profile ? "selected" : ""}>${esc(p.name)}${p.configured ? "" : " (not connected)"} &middot; ${p.lists} list${p.lists === 1 ? "" : "s"}</option>`).join("")}</select>
+        <button id="p_add">Add profile</button><button id="p_ren">Rename</button>${st.profile === "default" ? "" : '<button id="p_del">Delete profile</button>'}
+      </div>
+      <div id="p_edit" class="hide" style="margin-top:10px"><label>Profile name<input type="text" id="p_name" maxlength="40" autocomplete="off"></label>
+        <button class="primary" id="p_ok">Create</button> <button id="p_cancel">Cancel</button></div>
+    </div>
+    <div class="card wide form"><h3>AIOMetadata (Jellyfin)${many ? " &middot; " + esc(pname) : ""}</h3>
       <p>Paste the Jellyfin server address from AIOMetadata (the <b>Jellyfin</b> button next to Install), plus the username and client password from that dialog. Your lists are read from there, so you don't need a <code>LISTS</code> variable.</p>
       <label>Server address<input type="url" id="s_url" placeholder="https://aiometadata.example.com/jellyfin/your-configuration-id" value="${esc(j.url)}"></label>
       <label>Username<input type="text" id="s_user" value="${esc(j.user)}" autocomplete="off"></label>
@@ -2564,22 +2708,40 @@ async function renderSettings() {
     const bt = $("#s_gone");
     if (!bt.dataset.armed) { bt.dataset.armed = "1"; bt.textContent = "Click again to remove them for good"; setTimeout(() => { if (bt.dataset.armed) drawJf(); }, 5000); return; }
     bt.disabled = true;
-    try { const r = await api("/api/jf_remove_missing", {}); toast(`Removed ${r.removed} list(s) and their stored covers.`); await loadJf(); setTimeout(refreshData, 500); }
+    try { const r = await api("/api/jf_remove_missing" + PQ(), {}); toast(`Removed ${r.removed} list(s) and their stored covers.`); await loadJf(); setTimeout(refreshData, 500); }
     catch (e) { toast(e.message, true); }
     bt.disabled = false;
   };
   $("#s_connect").onclick = async () => {
     const bt = $("#s_connect"); bt.disabled = true; $("#s_status").textContent = "Connecting...";
     try {
-      const r = await api("/api/jf_connect", {url: $("#s_url").value, user: $("#s_user").value, password: $("#s_pass").value});
+      const r = await api("/api/jf_connect" + PQ(), {url: $("#s_url").value, user: $("#s_user").value, password: $("#s_pass").value});
       $("#s_status").textContent = `Connected to ${r.server || "server"} as ${r.user}. Saved.`; $("#s_pass").value = ""; $("#s_load").disabled = false; loadJf();
     } catch (e) { $("#s_status").textContent = ""; toast(e.message, true); }
     bt.disabled = false;
   };
+  const pSel = $("#p_sel"), pEdit = $("#p_edit"); let pMode = "add";
+  pSel.onchange = () => { S.profile = pSel.value; sessionStorage.setItem("qb_profile", S.profile); S.jf = []; renderSettings(); };
+  $("#p_add").onclick = () => { pMode = "add"; $("#p_name").value = ""; $("#p_ok").textContent = "Create"; pEdit.classList.remove("hide"); $("#p_name").focus(); };
+  $("#p_ren").onclick = () => { pMode = "rename"; $("#p_name").value = pname; $("#p_ok").textContent = "Rename"; pEdit.classList.remove("hide"); $("#p_name").focus(); };
+  $("#p_cancel").onclick = () => pEdit.classList.add("hide");
+  $("#p_ok").onclick = async () => {
+    try {
+      if (pMode === "add") { const r = await api("/api/profile_add", {name: $("#p_name").value}); S.profile = r.id; sessionStorage.setItem("qb_profile", S.profile); S.jf = []; toast("Profile created. Connect it to its AIOMetadata address below."); }
+      else { await api("/api/profile_rename", {id: S.profile, name: $("#p_name").value}); toast("Renamed."); }
+      renderSettings(); refreshLists();
+    } catch (e) { toast(e.message, true); }
+  };
+  if ($("#p_del")) $("#p_del").onclick = async () => {
+    const bt = $("#p_del");
+    if (!bt.dataset.armed) { bt.dataset.armed = "1"; bt.textContent = "Click again to delete this profile and its lists"; setTimeout(() => { bt.dataset.armed = ""; bt.textContent = "Delete profile"; }, 5000); return; }
+    try { const r = await api("/api/profile_delete", {id: S.profile}); toast(`Profile deleted, ${r.removed_lists} list(s) and their covers removed.`); S.profile = "default"; sessionStorage.setItem("qb_profile", "default"); S.jf = []; renderSettings(); refreshLists(); setTimeout(refreshData, 500); }
+    catch (e) { toast(e.message, true); }
+  };
   const impState = {text: "", name: "", res: null};
   const impRun = async (tick) => {
     const mode = document.querySelector("input[name=imp_mode]:checked").value;
-    return api("/api/aiom_import", {text: impState.text, base: S.base, mode, tick: !!tick});
+    return api("/api/aiom_import" + PQ(), {text: impState.text, base: S.base, mode, tick: !!tick});
   };
   const impDraw = () => {
     const r = impState.res, c = r.counts, box = $("#imp_out");
@@ -2646,7 +2808,7 @@ async function refreshData() {
 }
 async function loadJf() {
   $("#s_lists").innerHTML = '<p style="color:var(--dim)">Reading your lists from AIOMetadata...</p>';
-  try { S.jf = (await api("/api/jf_discover")).lists; drawJf(); }
+  try { S.jf = (await api("/api/jf_discover" + PQ())).lists; drawJf(); }
   catch (e) { $("#s_lists").innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
 function drawJf() {
@@ -2674,7 +2836,7 @@ function drawJf() {
 async function saveJf() {
   const bt = $("#s_save"); bt.disabled = true;
   try {
-    const r = await api("/api/jf_lists", {lists: S.jf.map(l => ({path: l.path, key: l.key, enabled: !!l.enabled}))});
+    const r = await api("/api/jf_lists" + PQ(), {lists: S.jf.map(l => ({path: l.path, key: l.key, enabled: !!l.enabled}))});
     toast(`Saved. ${r.enabled} list(s) enabled${r.started.length ? "; picking their first covers now" : ""}.`);
     setTimeout(refreshData, 3000); setTimeout(refreshData, 15000);
   } catch (e) { toast(e.message, true); }
@@ -2782,12 +2944,13 @@ function inH(ts) {
 }
 
 function renderLists() {
+  const showP = new Set(S.lists.map(l => l.profile).filter(Boolean)).size > 1;
   $("#count").textContent = `${S.lists.length} lists \u00b7 rotates every ${S.hours} h`;
   $("#lgrid").innerHTML = S.lists.map(l => `
     <div class="tile" data-list="${esc(l.key)}">
       <div class="img"><img loading="lazy" src="/collection-hero/${esc(l.key)}.jpg?v=${esc(l.ver)}" alt="" onerror="this.style.display='none'"></div>
       <div class="meta"><div class="t">${esc(l.key)}</div>
-        <div class="s">${l.title ? esc(l.title) + (l.year ? " (" + esc(l.year) + ")" : "") : "(pending)"} &middot; ${l.count} items</div>
+        <div class="s">${l.title ? esc(l.title) + (l.year ? " (" + esc(l.year) + ")" : "") : "(pending)"} &middot; ${l.count} items${showP && l.profile ? " &middot; " + esc(l.profile) : ""}</div>
         <div class="badges">${l.pinned ? '<span class="b pin">kept</span>' : l.next ? `<span class="b">next ${inH(l.next)}</span>` : ""}<button class="copybtn" data-copy="${esc(S.base)}/collection-hero/${esc(l.key)}.jpg">Copy URL</button>${l.thumbs ? `<button class="copybtn" data-copy="${esc(S.base)}/collection-covers/${esc(l.key)}.jpg">Copy thumb URL</button>` : ""}</div></div></div>`).join("");
 }
 $("#lgrid").onclick = e => {
@@ -3293,6 +3456,18 @@ class H(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj).encode(), "application/json", extra={"Cache-Control": "no-store"})
 
     def _api(self, method, url, parts):
+        pid = urllib.parse.parse_qs(url.query).get("profile", [None])[0]
+        try:
+            ctx = jf_ctx(pid)
+            ctx.__enter__()
+        except KeyError:
+            return self._json(400, {"error": "unknown profile"})
+        try:
+            return self._api_run(method, url, parts)
+        finally:
+            ctx.__exit__()
+
+    def _api_run(self, method, url, parts):
         if not CFG["admin_token"]:
             return self._json(403, {"error": "Set ADMIN_TOKEN to use the browser"})
         if not self._authed(url):
@@ -3313,6 +3488,12 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, settings_view())
             if method == "POST" and name == "options":
                 return self._json(200, options_save(body))
+            if method == "POST" and name == "profile_add":
+                return self._json(200, profile_add(body.get("name")))
+            if method == "POST" and name == "profile_rename":
+                return self._json(200, profile_rename(str(body.get("id", "")), body.get("name")))
+            if method == "POST" and name == "profile_delete":
+                return self._json(200, profile_delete(str(body.get("id", ""))))
             if method == "POST" and name == "jf_connect":
                 return self._json(200, jf_connect(body))
             if method == "GET" and name == "jf_discover":

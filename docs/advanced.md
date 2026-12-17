@@ -1,8 +1,81 @@
 # Quality Backdrops: advanced reference
 
-The [README](../README.md) covers what the app is, a basic Docker deployment, and day-to-day use in the browser. This page holds the detail.
+The [README](../README.md) explains what the app is and how to use it in the browser. This page covers running it
+(Docker), every setting, and the technical detail.
 
-Contents: [Lists](#lists) · [All variables](#configuration) · [Endpoints](#endpoints) · [Forcing a refresh by URL](#forcing-a-refresh) · [Best-quality backdrops](#best-quality-backdrops) · [Reverse proxy and CORS](#behind-a-reverse-proxy) · [Notes](#notes)
+Contents: [Docker](#running-it-with-docker) · [Basic variables](#environment-variables-quick-reference) · [Lists and profiles](#lists) · [All variables](#configuration) · [Endpoints](#endpoints) · [Forcing a refresh by URL](#forcing-a-refresh) · [Best-quality backdrops](#best-quality-backdrops) · [Covers](#covers-thumbnails-and-logos) · [Importing an export](#importing-an-aiometadata-export) · [Reverse proxy and CORS](#behind-a-reverse-proxy) · [Notes](#notes)
+
+## Running it with Docker
+
+You need a [TMDB API key](https://www.themoviedb.org/settings/api) (v3 key or v4 read token). A
+[TVDB v4 key](https://thetvdb.com/api-information) and a [fanart.tv key](https://fanart.tv/get-an-api-key/) are optional but
+give more backdrops to choose from. Everything is configured in the compose file; there is no separate env file.
+
+```yaml
+services:
+  quality-backdrops:
+    image: ghcr.io/danaramapyjama/quality-backdrops:latest
+    container_name: quality-backdrops
+    restart: unless-stopped
+    ports:
+      - "8099:8099"
+    environment:
+      TMDB_API_KEY: your-tmdb-key
+      TVDB_API_KEY: your-tvdb-key          # optional
+      FANART_API_KEY: your-fanart-key      # optional
+      ADMIN_TOKEN: choose-a-long-random-token
+      BASE_URL: https://covers.example.com
+      BACKDROPS_ENABLED: "true"
+    volumes:
+      - cover-data:/data
+
+volumes:
+  cover-data:
+```
+
+```bash
+docker compose up -d
+```
+
+Open `http://<host>:8099/browse` and sign in with your `ADMIN_TOKEN`. A fuller example with every option is in
+[`docker-compose.yml`](../docker-compose.yml). To update: `docker compose pull && docker compose up -d`. Your data lives in
+the `cover-data` volume, so updates don't lose anything.
+
+## Environment variables (quick reference)
+
+Only `TMDB_API_KEY` is required. Lists and image quality are normally set in the browser (see below), so
+you won't need most of these. Every setting is listed in full under [All variables](#configuration).
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TMDB_API_KEY` | required | TMDB key: movie and show images |
+| `TVDB_API_KEY` | empty | TVDB key: TV and anime backgrounds, and extra movie backdrops |
+| `FANART_API_KEY` | empty | fanart.tv key: adds fanart.tv images to the comparison |
+| `ADMIN_TOKEN` | empty | Password for `/browse` and everything that changes something. Empty disables it |
+| `BASE_URL` | `http://localhost:8099` | Your public address, used for the links the page shows and copies |
+| `BACKDROPS_ENABLED` | false | Turns on the best-quality backdrop service |
+| `ROTATE_HOURS` | 48 | How often each cover changes |
+| `SYNC_HOURS` | 0 | `0` re-reads a list only when its cover rotates; otherwise also every N hours |
+| `BACKDROP_MAX_WIDTH` | 0 | Largest backdrop width: 3840, 2560, 1920, 1280, or `0` for no limit (also in Settings) |
+| `COVER_MAX_WIDTH` | 1280 | Largest cover width, same choices; `0` = original (also in Settings) |
+| `THUMBS_ENABLED` | true | Make small thumbnails at `/landscape-thumbs/...` |
+| `THUMB_DIFFERENT` | true | Backdrop thumbnail is a different picture from the backdrop; `false` = same, smaller (also in Settings) |
+| `COVER_LOGO` | false | Put the title's logo in the top-left corner of the full-size cover (also in Settings) |
+| `THUMB_WIDTH` / `THUMB_QUALITY` | 780 / 85 | Thumbnail size and JPEG quality |
+| `CACHE_SECONDS` | 900 | How long apps may cache a cover. `0` = always check for a new one |
+| `BACKDROP_CACHE_SECONDS` | 86400 | How long apps may cache a backdrop |
+| `CACHE_MAX_MB` | 0 | Size limit for the cover cache (0 = none) |
+| `BACKDROP_MAX_MB` | 0 | Size limit for the backdrop library (0 = none) |
+| `BACKDROP_ON_DEMAND` | false | Also fetch titles that aren't in your lists when asked for |
+| `BACKDROP_REFRESH_DAYS` | 30 | How often each title is re-checked for better art (0 = never) |
+| `BACKDROP_CHECK_HOURS` | 6 | How often the worker looks for new work |
+| `BACKDROP_PREFER_TEXTLESS` | true | Textless art always beats art with a title on it |
+| `BACKDROP_FANART` / `BACKDROP_TVDB_MOVIES` | true | Use fanart.tv; compare TVDB artwork for movies |
+| `MIN_BACKDROP_WIDTH` / `IMAGE_SIZE` / `FALLBACK_TO_TMDB` | 1280 / w1280 / true | Older cover settings; `IMAGE_SIZE` sets the default for `COVER_MAX_WIDTH` |
+| `JELLYFIN_URL` / `JELLYFIN_USER` / `JELLYFIN_PASSWORD` | empty | AIOMetadata login, if you'd rather not use the Settings tab |
+| `MDBLIST_API_KEY` / `LISTS` | empty | Only for MDBList lists (see [Lists](#lists)) |
+| `TVDB_PIN` / `FANART_CLIENT_KEY` | empty | Only for subscriber-type TVDB keys / a personal fanart.tv key |
+| `PORT` | 8099 | Port the app listens on |
 
 ## Lists
 
@@ -34,12 +107,34 @@ Notes:
   AIOMetadata are unreliable, so they're ignored.
 - Anime with only MyAnimeList/AniList/Kitsu ids are matched on TVDB by name (and year). Each match is
   logged and remembered in `/data/jf_names.json`.
-- The password is stored **in plain text** in `/data/settings.json` inside the data volume, and is never
+- Passwords are stored **in plain text** in `/data/settings.json` inside the data volume (one per profile), and are never
   shown again by the UI or API.
 - `JELLYFIN_URL`, `JELLYFIN_USER` and `JELLYFIN_PASSWORD` can be set as variables instead; the Settings
   tab wins when both exist.
 - If you set a `LISTS` variable too, those lists still work and win on key clashes. You can delete `LISTS`
   once you've re-enabled the same keys in Settings; the history for a key is kept.
+
+### Profiles
+
+A profile is one AIOMetadata configuration: its own Jellyfin address, username, password, lists and keys. Use
+one per person, or per AIOMetadata configuration ID. They share everything else: the TMDB/TVDB/fanart.tv keys,
+the backdrop library (a title is fetched once however many profiles list it) and the image settings.
+
+- **Default profile:** always exists, can be renamed but not deleted. The `JELLYFIN_*` variables and any
+  existing setup belong to it, and its keys and sources are unchanged from before profiles existed.
+- **Keys are unique across all profiles** (and the `LISTS` variable), because every address is
+  `/collection-hero/<key>.jpg`. For any profile except the default, the suggested key starts with the profile's
+  id (`kids-film-watchlist`). Saving a key another profile already uses is refused.
+- **Storage:** `/data/settings.json` holds a `profiles` list. Each entry has `id`, `name`, `jellyfin`
+  (`url`, `user`, `password`) and `jf_lists`. An older single-profile file is converted into the default
+  profile the first time this version starts.
+- **Sources:** the default profile's lists are read as `jellyfin:<path>`. Other profiles use `jellyfin@<id>:<path>`,
+  each with that profile's own login.
+- **Deleting a profile** forgets its lists, covers, stored list copies and built images. Backdrops are kept,
+  because they belong to titles, not profiles (use **Remove items not in a list** on the Maintenance tab to clear
+  titles nobody lists any more).
+- Everything in the Settings tab (connection, lists, import, key reset, remove missing) works on the profile
+  chosen at the top. The API takes the profile as `?profile=<id>` on those calls.
 
 ### From MDBList
 
@@ -232,13 +327,7 @@ docker compose pull && docker compose up -d
 Your covers, backdrops and rotation schedule are kept in the `/data` volume, so updates and restarts
 don't re-roll anything.
 
-## Behind a reverse proxy
-
-Point your proxy (Traefik, Caddy, nginx) at port 8099 and set `BASE_URL` to the public HTTPS
-address. Covers and backdrops are safe to expose. `/rotate` and `/backdrops/run` stay off unless
-`ADMIN_TOKEN` is set.
-
-### Covers: thumbnails and logos
+## Covers: thumbnails and logos
 
 Each list's cover is one pick. Both the full-size cover and its thumbnail are made from that pick at the
 moment it is chosen, so they always change together. Lists rotate independently of each other (each on its
@@ -257,7 +346,7 @@ own 48-hour clock), but never a list's cover and thumbnail apart.
   again within a few minutes. Switching the setting rebuilds covers the next time they are requested.
 - The finished files live in `/data/coverout/`; they are rebuilt on demand if deleted.
 
-### Importing an AIOMetadata export
+## Importing an AIOMetadata export
 
 In Settings, **Import an AIOMetadata export** reads a collections export from AIOMetadata (the JSON file with
 `exportType: aiometadataCollections`, version 1) and returns the same file with every folder's
@@ -273,6 +362,12 @@ In Settings, **Import an AIOMetadata export** reads a collections export from AI
 - The file is processed in the request and never stored. It is sent to the app (up to 8 MB), so keep the app
   on a trusted network. The top-level entry's own `backdropImageUrl` is not touched. Running the import again
   on its own output changes nothing.
+
+## Behind a reverse proxy
+
+Point your proxy (Traefik, Caddy, nginx) at port 8099 and set `BASE_URL` to the public HTTPS
+address. Covers and backdrops are safe to expose. `/rotate` and `/backdrops/run` stay off unless
+`ADMIN_TOKEN` is set.
 
 ### Using the images from other web apps
 

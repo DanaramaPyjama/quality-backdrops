@@ -2,139 +2,127 @@
 
 > **This is a personal project, hosted at home. Feel free to use it under the licence, but please do not charge for it. No security has been baked in due to where I use it. No support is given. Use it at your own risk.**
 
+**Running it with Docker, every setting, endpoints and the technical detail are in the [advanced reference](docs/advanced.md).**
+
+<details>
+<summary><strong>Changelog</strong></summary>
+
+**17 December 2026**
+- **Profiles:** connect more than one AIOMetadata address (its own login, lists and keys). Everything else is shared.
+- **JSON import and export:** choose an AIOMetadata collections export and the app fills in every cover and hero address, ready to import back.
+- **Collection thumbnails:** every collection cover now has a thumbnail made from the same pick, so the two always change together.
+- **Optional title logo** in the top-left corner of the full-size collection cover.
+- **Keys:** *Reset keys to suggested* (a list keeps its cover when its key changes) and *Remove lists that are no longer in AIOMetadata*.
+- **Hero URL / Cover URL buttons** on every list in Settings.
+- **New addresses** (the old ones no longer work): `/collection-hero/<key>.jpg`, `/collection-covers/<key>.jpg`, `/background/...`, `/landscape-thumbs/...`. The title patterns now include the IMDb and TVDB ids.
+- Tabs renamed to **Titles** and **Collections**.
+
+**Earlier in December 2026**
+- Renamed to **Quality Backdrops**. Settings tab: connect to AIOMetadata, tick lists, choose image quality, copyable addresses.
+- Collections only use the lists you ticked inside them, and a progress panel shows what the app is doing.
+- Remove everything that isn't in a list any more; Stop button for the running fetch.
+- Images can be loaded by other web apps (CORS), and the grid retries images that fail to load.
+- Sortable image comparison, with a Copy URL button per title.
+- The Docker image is rebuilt weekly so security fixes arrive without a code change.
+</details>
+
 Built for [AIOMetadata](https://github.com/cedya77/aiometadata) and the Jellyfin server it provides. It does two jobs for the
 lists and collections AIOMetadata gives your Jellyfin apps:
 
 1. **The best-quality backdrop for every title in your lists.** Use it as AIOMetadata's artwork override and
    your Jellyfin apps show the highest-quality background available on the home screen and on each title's
    details page. It also makes a small thumbnail for browse rows, so those don't download 4K images.
-2. **A rotating cover for each collection.** The image behind a collection's permanent URL switches to a
-   random title from the lists inside it every 48 hours (configurable).
+2. **A rotating cover for each collection.** The image behind a collection's permanent address switches to a
+   random title from the lists inside it every 48 hours, and each cover comes with a matching thumbnail.
 
 **The covers are designed only to work for AIOMetadata collections.** Using them anywhere else (Plex, Emby,
-Kometa and so on) isn't something I've tested or support. MDBList lists work as a source too.
+Kometa and so on) isn't something I've tested or support.
 
 **Artwork caching:** covers only rotate if nothing caches the image. AIOMetadata's artwork cache needs an exception
 for the covers address, and apps that let you switch off their artwork cache should have it off. See
 [AIOMetadata and caching](#aiometadata-and-caching).
 
-- **Movies** use TMDB backdrops, with TVDB and fanart.tv artwork compared where available
-- **TV shows and anime series** use TVDB backgrounds, compared with TMDB and fanart.tv
-- Prefers textless art, cycles through every item before repeating, never repeats back to back
-- Covers are only downloaded when an item is picked, so API usage is tiny
-- **Best-quality backdrop service** (switch on with `BACKDROPS_ENABLED`): the highest-resolution,
-  least-compressed textless image for every title in your lists, with a cap on resolution if you want one
-- A **browser page** to see every backdrop, compare every candidate from every source, and swap in a different one
-- Single Python file (Pillow is the only dependency, for thumbnails). Multi-arch image (amd64 and arm64)
+![The Titles tab: every backdrop with its thumbnail shown as a purple inset](docs/browse.jpg)
 
-![The /browse page: every backdrop with its thumbnail shown as a purple inset](docs/browse.jpg)
+## How it works
 
-## Quick start (Docker)
-
-You need a [TMDB API key](https://www.themoviedb.org/settings/api) (v3 key or v4 read token). A
-[TVDB v4 key](https://thetvdb.com/api-information) and a [fanart.tv key](https://fanart.tv/get-an-api-key/) are optional but
-give more backdrops to choose from. Everything is configured in the compose file; there is no separate env file.
-
-```yaml
-services:
-  quality-backdrops:
-    image: ghcr.io/danaramapyjama/quality-backdrops:latest
-    container_name: quality-backdrops
-    restart: unless-stopped
-    ports:
-      - "8099:8099"
-    environment:
-      TMDB_API_KEY: your-tmdb-key
-      TVDB_API_KEY: your-tvdb-key          # optional
-      FANART_API_KEY: your-fanart-key      # optional
-      ADMIN_TOKEN: choose-a-long-random-token
-      BASE_URL: https://covers.example.com
-      BACKDROPS_ENABLED: "true"
-    volumes:
-      - cover-data:/data
-
-volumes:
-  cover-data:
-```
-
-```bash
-docker compose up -d
-```
-
-Open `http://<host>:8099/browse` and sign in with your `ADMIN_TOKEN`. A fuller example with every option is in
-[`docker-compose.yml`](docker-compose.yml). To update: `docker compose pull && docker compose up -d`. Your data lives in
-the `cover-data` volume, so updates don't lose anything.
-
-## Environment variables
-
-Only `TMDB_API_KEY` is required. Lists and image quality are normally set in the browser (see below), so
-you won't need most of these.
-
-| Variable | Default | What it does |
-|---|---|---|
-| `TMDB_API_KEY` | required | TMDB key: movie and show images |
-| `TVDB_API_KEY` | empty | TVDB key: TV and anime backgrounds, and extra movie backdrops |
-| `FANART_API_KEY` | empty | fanart.tv key: adds fanart.tv images to the comparison |
-| `ADMIN_TOKEN` | empty | Password for `/browse` and everything that changes something. Empty disables it |
-| `BASE_URL` | `http://localhost:8099` | Your public address, used for the links the page shows and copies |
-| `BACKDROPS_ENABLED` | false | Turns on the best-quality backdrop service |
-| `ROTATE_HOURS` | 48 | How often each cover changes |
-| `SYNC_HOURS` | 0 | `0` re-reads a list only when its cover rotates; otherwise also every N hours |
-| `BACKDROP_MAX_WIDTH` | 0 | Largest backdrop width: 3840, 2560, 1920, 1280, or `0` for no limit (also in Settings) |
-| `COVER_MAX_WIDTH` | 1280 | Largest cover width, same choices; `0` = original (also in Settings) |
-| `THUMBS_ENABLED` | true | Make small thumbnails at `/landscape-thumbs/...` |
-| `THUMB_DIFFERENT` | true | Backdrop thumbnail is a different picture from the backdrop; `false` = same, smaller (also in Settings) |
-| `COVER_LOGO` | false | Put the title's logo in the top-left corner of the full-size cover (also in Settings) |
-| `THUMB_WIDTH` / `THUMB_QUALITY` | 780 / 85 | Thumbnail size and JPEG quality |
-| `CACHE_SECONDS` | 900 | How long apps may cache a cover. `0` = always check for a new one |
-| `BACKDROP_CACHE_SECONDS` | 86400 | How long apps may cache a backdrop |
-| `CACHE_MAX_MB` | 0 | Size limit for the cover cache (0 = none) |
-| `BACKDROP_MAX_MB` | 0 | Size limit for the backdrop library (0 = none) |
-| `BACKDROP_ON_DEMAND` | false | Also fetch titles that aren't in your lists when asked for |
-| `BACKDROP_REFRESH_DAYS` | 30 | How often each title is re-checked for better art (0 = never) |
-| `BACKDROP_CHECK_HOURS` | 6 | How often the worker looks for new work |
-| `BACKDROP_PREFER_TEXTLESS` | true | Textless art always beats art with a title on it |
-| `BACKDROP_FANART` / `BACKDROP_TVDB_MOVIES` | true | Use fanart.tv; compare TVDB artwork for movies |
-| `MIN_BACKDROP_WIDTH` / `IMAGE_SIZE` / `FALLBACK_TO_TMDB` | 1280 / w1280 / true | Older cover settings; `IMAGE_SIZE` sets the default for `COVER_MAX_WIDTH` |
-| `JELLYFIN_URL` / `JELLYFIN_USER` / `JELLYFIN_PASSWORD` | empty | AIOMetadata login, if you'd rather not use the Settings tab |
-| `MDBLIST_API_KEY` / `LISTS` | empty | Only for MDBList lists (see the [advanced reference](docs/advanced.md#lists)) |
-| `TVDB_PIN` / `FANART_CLIENT_KEY` | empty | Only for subscriber-type TVDB keys / a personal fanart.tv key |
-| `PORT` | 8099 | Port the app listens on |
-
-## Setting it up in the browser
-
-1. **Sign in.** Open `/browse` and enter your `ADMIN_TOKEN`.
-2. **Connect AIOMetadata.** In AIOMetadata, use the **Jellyfin** button to get the server address, username and
-   client password. In **Settings**, paste them and press **Connect and save**. The password is stored in plain
-   text in the data volume and never shown again.
-3. **Choose your lists.** Press **Load lists**, tick the lists you want, and **Save lists**. Each gets a **key**:
-   its permanent cover address is `/collection-hero/<key>.jpg`. You can also tick a **collection**: its cover is a random
-   title from the lists you ticked inside it. Next Up and Upcoming are offered too.
-   Lists that no longer exist in AIOMetadata can be removed with one button, and any key you've edited can be reset
-   to the suggested one.
-4. **Choose image quality.** Under **Image quality**, pick the largest backdrop and cover width, whether backdrop
-   thumbnails are a different picture or the same one smaller, and whether covers get the title's logo.
-5. **Use the addresses in AIOMetadata.** The Settings tab shows copyable patterns:
-   - Backdrops, as AIOMetadata's artwork override: `/background/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}`
-   - Thumbnails: `/landscape-thumbs/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}`
-   - Covers, as each collection's **Cover image URL**: `/collection-hero/<key>.jpg`
-   - Cover thumbnails: `/collection-covers/<key>.jpg` (the same pick as the cover, smaller, so the two always change together)
-   - Each list in the Settings table also has **Hero URL** and **Cover URL** buttons that copy its exact address.
-   - **Shortcut:** if you've already set up your collections in AIOMetadata, export them and choose the file under
-     **Import an AIOMetadata export** in Settings. The app fills in every cover and hero address for you and gives
-     you back an updated file to import into AIOMetadata. It can also tick the matching lists.
-6. **Watch it work.** **Maintenance** shows progress while backdrops are fetched. The first run over a large
-   library takes a while.
+- **Movies** use TMDB backdrops, with TVDB and fanart.tv artwork compared where available. **TV shows and anime**
+  use TVDB backgrounds, compared with TMDB and fanart.tv.
+- For each title the app picks the highest-resolution, least-compressed textless image. You can cap the
+  resolution, and you can always choose a different image by hand.
+- Backdrops are fetched in the background and kept, so your apps get a fast answer. Titles are re-checked
+  now and then in case better art has appeared.
+- Collection covers pick a random title from the lists inside the collection, cycle through every title before
+  repeating, and never repeat back to back. Each list changes on its own schedule.
+- Everything is managed from one page in your browser, `/browse`. There's nothing to edit in files.
 
 ## Using the page
 
-- **Titles tab:** every title in your lists with its backdrop and thumbnail. Filter by title, type, resolution,
-  source or list. Click a title to compare every image from TMDB, TVDB and fanart.tv; sort them by resolution,
-  size, source or in use; press **Use as backdrop** or **Use as thumbnail** to choose one (it's then pinned and
-  never replaced automatically); or **Copy URL** for that title's exact address.
-- **Collections tab:** every list and collection with its current cover and next change. Open one to choose a
-  specific cover, **Keep this cover**, **Resume rotation**, or **Pick random now**.
-- **Maintenance tab:** progress while the app works, plus these actions (all in the browser, no commands needed):
+Open `/browse` and sign in with your `ADMIN_TOKEN`. There are four tabs.
+
+### Settings
+
+Set this up first, working from the top down.
+
+**Profile.** A profile is one AIOMetadata address with its own login and its own lists. Most people only need the
+default one. Add another to use a second AIOMetadata configuration, for example one for each person at home. Each
+profile has its own lists and keys, but they share the backdrop library and the image settings. You can rename a
+profile or delete it (deleting removes its lists and covers, not the backdrops).
+
+**AIOMetadata (Jellyfin).** In AIOMetadata use the **Jellyfin** button to get the server address, username and
+client password, paste them here and press **Connect and save**. The password is stored in plain text and never
+shown again.
+
+**Image quality.**
+- **Titles: largest backdrop width** and **Collections: largest cover width**. Pick 4K, 1440p, 1080p, 720p or no
+  limit. Changes apply to images fetched from now on; the buttons below the settings update what's already stored.
+- **Title thumbnails:** either a different picture from the backdrop (so a title looks different in a row and on
+  its page), or the same picture made smaller.
+- **Collection covers:** optionally put the title's logo in the top-left corner of the full-size cover. Titles
+  without a logo get the plain picture, and thumbnails never get a logo.
+
+**Lists.** Press **Load lists** to read your collections and lists from AIOMetadata.
+- Tick the lists you want. Tick a collection too and its cover is picked from the lists you ticked inside it.
+  Next Up and Upcoming are offered as well.
+- Each list has a **key**, which is the permanent part of its address. It's suggested for you; change it only if
+  you want to keep an address you already use. **Reset key** (or **Reset keys to suggested**) puts keys back to
+  the suggested ones.
+- **Hero URL** and **Cover URL** on each row copy that list's two addresses.
+- **Remove N no longer in AIOMetadata** clears out lists that have gone from AIOMetadata (it asks you to click twice).
+- Press **Save lists** to apply your changes. A list whose key you change keeps its current cover, but its old
+  address stops working.
+
+**Import an AIOMetadata export.** The quickest way to set up your collections. In AIOMetadata, export your
+collections, then choose that file here. The app finds each folder on your server and writes its cover and hero
+addresses into the file. You see a table of what matched, then:
+- **Download updated JSON** gives you the file to import back into AIOMetadata.
+- **Tick the matched lists** turns those lists on in this app.
+- Choose whether to replace every address or only fill in empty ones.
+
+**URL patterns.** Copyable patterns to paste into AIOMetadata:
+- **Title background** is AIOMetadata's artwork override for backdrops.
+- **Title landscape thumbnail** is the small version for browse rows.
+- **Collection hero (full size)** is each collection's backdrop, and **Collection cover (thumbnail)** is its cover.
+
+### Titles
+
+Every title in your lists, with its backdrop and thumbnail. Filter by title, type, resolution, source or list.
+Click a title to compare every image from TMDB, TVDB and fanart.tv. Sort them by resolution, file size, source or
+what's in use. **Use as backdrop** or **Use as thumbnail** pins your choice, so it's never replaced
+automatically. **Copy URL** gives that title's exact address.
+
+### Collections
+
+Every list and collection with its current cover, the title it came from, and when it changes next. Open one to
+pick a specific cover by choosing a title and an image, **Keep this cover** so it stops rotating, **Resume
+rotation**, or **Pick random now**. When a cover is a title you chose, you can **Use as thumbnail** on a different
+image of that same title (it lasts until the cover changes), or go back to **Thumbnail: same as cover**. If you
+have more than one profile, each list shows which profile it belongs to.
+
+### Maintenance
+
+Shows what the app is doing now (fetching backdrops, building thumbnails, reading lists), with progress and an
+estimate. Everything below happens in the browser:
 
 | To do this | Press |
 |---|---|
@@ -145,7 +133,7 @@ you won't need most of these.
 | Delete anything not in a list (after unticking lists) | **Remove them** |
 | Free cover-cache space | **Purge cache** |
 
-Hand-picked images are kept by all of these unless you say otherwise.
+Images you picked by hand are kept by all of these unless you say otherwise.
 
 ## AIOMetadata and caching
 
@@ -155,8 +143,7 @@ Covers only rotate if nothing caches the image.
 2. Add your covers address (for example `covers.yourdomain.com`) to AIOMetadata's **image cache** as an exception.
 3. Consider a cache time of 12 or 24 hours. AIOMetadata redirects image requests, and browsers may keep that
    redirect for up to 24 hours, so a new cover can take a while to appear.
-4. In any Jellyfin app that lets you turn off its artwork cache, turn it off. `CACHE_SECONDS: 0` makes apps
-   check for a new image every time.
+4. In any Jellyfin app that lets you turn off its artwork cache, turn it off.
 5. If AIOMetadata is an addon in AIOStreams, you may also want to stop AIOStreams caching catalogues for addons.
 
 ## FAQ
@@ -176,7 +163,7 @@ Yes, feel free to use the code under the terms of the licence. It's provided fre
 <details>
 <summary><strong>Is it secure?</strong></summary>
 
-I built this for myself, running on a private network, so there are no security controls baked in. It's designed for a single user. The cover, backdrop and thumbnail images are public, and anything that changes something needs the `ADMIN_TOKEN`. Your AIOMetadata password is stored in plain text in the data volume.
+I built this for myself, running on a private network, so there are no security controls baked in. It's designed for a single user. The cover, backdrop and thumbnail images are public, and anything that changes something needs the `ADMIN_TOKEN`. Your AIOMetadata passwords are stored in plain text in the data volume.
 </details>
 
 <details>
@@ -184,11 +171,6 @@ I built this for myself, running on a private network, so there are no security 
 
 None, I built it for personal use. Use it, fork it, do what you like. I won't be accepting PRs. If you fork it and improve it, let me know, as I may start using your version instead. 😄
 </details>
-
-## More detail
-
-The [advanced reference](docs/advanced.md) covers MDBList lists, every setting in full, the endpoints, how the
-best image is chosen, thumbnails, forcing a refresh by URL, running behind a reverse proxy, and publishing your own fork.
 
 ## Credits
 
