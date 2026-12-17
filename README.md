@@ -113,8 +113,8 @@ you won't need most of these.
 4. **Choose image quality.** Under **Image quality**, pick the largest backdrop and cover width, whether backdrop
    thumbnails are a different picture or the same one smaller, and whether covers get the title's logo.
 5. **Use the addresses in AIOMetadata.** The Settings tab shows copyable patterns:
-   - Backdrops, as AIOMetadata's artwork override: `/background/{tmdb_id}?type={type}`
-   - Thumbnails: `/landscape-thumbs/{tmdb_id}?type={type}`
+   - Backdrops, as AIOMetadata's artwork override: `/background/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}`
+   - Thumbnails: `/landscape-thumbs/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}`
    - Covers, as each collection's **Cover image URL**: `/collection-hero/<key>.jpg`
    - Cover thumbnails: `/collection-covers/<key>.jpg` (the same pick as the cover, smaller, so the two always change together)
 6. **Watch it work.** **Maintenance** shows progress while backdrops are fetched. The first run over a large

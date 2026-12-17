@@ -167,10 +167,13 @@ real size is read from the file. Titles are re-checked every
 and a different show. Without `type`, an ambiguous id returns a 404 rather than guessing. IMDb ids are
 unique, so they never need a type. `type` accepts `movie`, `series`, `tv`, `show` or `anime`.
 Placeholders that arrive unfilled (a literal `{...}`, `undefined` and so on) are ignored.
+That is why the example pattern below passes `imdb_id` and `tvdb_id` as well as `tmdb_id`: whichever ids
+the client has are used, and any it can't fill in are ignored. Shows are matched on TVDB first, so
+`tvdb_id` helps for anime and for shows TMDB doesn't know. `stremio_id` and `id` are accepted too.
 
 For example, in AIOMetadata's artwork override:
 ```
-https://covers.example.com/background/{tmdb_id}?type={type}
+https://covers.example.com/background/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}
 ```
 
 Titles that aren't in your lists return a 404 unless `BACKDROP_ON_DEMAND` is on, so the client
@@ -186,8 +189,8 @@ parallel URL.
 
 | Image | URL | Typical size |
 |---|---|---|
-| Backdrop | `/background/{tmdb_id}?type={type}` | up to 4K |
-| Thumbnail | `/landscape-thumbs/{tmdb_id}?type={type}` | 780px wide |
+| Backdrop | `/background/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}` | up to 4K |
+| Thumbnail | `/landscape-thumbs/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}` | 780px wide |
 
 The URL accepts the same forms as `/background`. Use it wherever an app asks for a small landscape image.
 

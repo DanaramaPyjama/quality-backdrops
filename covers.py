@@ -2393,7 +2393,7 @@ async function renderSettings() {
     </div>
     <div class="card wide"><h3>URL patterns</h3>
       <p>Use these in other apps. <code>{type}</code> is <code>movie</code> or <code>series</code>. ${b === location.origin ? "Set <code>BASE_URL</code> so these use your public address." : ""}</p>
-      ${[["Title background", `${b}/background/{tmdb_id}?type={type}`], ["Title landscape thumbnail", `${b}/landscape-thumbs/{tmdb_id}?type={type}`], ["Collection hero (full size)", `${b}/collection-hero/<key>.jpg`], ["Collection cover (thumbnail)", `${b}/collection-covers/<key>.jpg`]].map(r => `<div class="pat"><b>${r[0]}</b><code>${esc(r[1])}</code><button class="copybtn" data-copy="${esc(r[1])}">Copy</button></div>`).join("")}
+      ${[["Title background", `${b}/background/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}`], ["Title landscape thumbnail", `${b}/landscape-thumbs/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}`], ["Collection hero (full size)", `${b}/collection-hero/<key>.jpg`], ["Collection cover (thumbnail)", `${b}/collection-covers/<key>.jpg`]].map(r => `<div class="pat"><b>${r[0]}</b><code>${esc(r[1])}</code><button class="copybtn" data-copy="${esc(r[1])}">Copy</button></div>`).join("")}
       <p style="margin-top:8px">For one title, open it on the Titles tab: its window has the exact backdrop and thumbnail URLs to copy.</p>
     </div>`;
   document.querySelectorAll("#swrap [data-copy]").forEach(x => x.onclick = () => copyText(x.dataset.copy));
