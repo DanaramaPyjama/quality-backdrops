@@ -3,7 +3,7 @@
 The [README](../README.md) explains what the app is and how to use it in the browser. This page covers running it
 (Docker), every setting, and the technical detail.
 
-Contents: [Docker](#running-it-with-docker) · [Basic variables](#environment-variables-quick-reference) · [Lists and profiles](#lists) · [All variables](#configuration) · [Endpoints](#endpoints) · [Forcing a refresh by URL](#forcing-a-refresh) · [Best-quality backdrops](#best-quality-backdrops) · [Covers](#covers-thumbnails-and-logos) · [Importing an export](#importing-an-aiometadata-export) · [Reverse proxy and CORS](#behind-a-reverse-proxy) · [Notes](#notes)
+Contents: [Docker](#running-it-with-docker) · [Basic variables](#environment-variables-quick-reference) · [Lists and profiles](#lists) · [All variables](#configuration) · [Endpoints](#endpoints) · [Forcing a refresh by URL](#forcing-a-refresh) · [Best-quality backdrops](#best-quality-backdrops) · [Covers](#covers-thumbnails-and-logos) · [Importing an export](#importing-an-aiometadata-export) · [Reverse proxy, CORS and AIOMetadata's cache](#behind-a-reverse-proxy) · [Notes](#notes)
 
 ## Running it with Docker
 
@@ -383,6 +383,23 @@ address. Covers and backdrops are safe to expose. `/rotate` and `/backdrops/run`
 app on another address, such as AIOStreams' web client, can load them with `fetch` or a `crossorigin` image
 without a browser error. Nothing under `/api` or `/browse` does, so the management page can't be read from
 another site. If a reverse proxy adds its own CORS headers, make sure it doesn't duplicate them.
+
+### After changing the image address patterns in AIOMetadata
+
+If you change the URL patterns in AIOMetadata (for example when this app's addresses were renamed), AIOMetadata can
+keep handing out the **old** address for up to 7 days. Its Jellyfin side doesn't fetch the image addresses directly: it
+goes through image tags that it caches in Redis. Until they expire, apps show the fallback art (for example a TVDB
+episode screenshot) because the old address no longer exists here. The Dashboard's cache clear does not remove them.
+
+Delete just those keys on the Docker host (no restart needed), then hard-reload the app:
+
+```
+docker exec aiometadata_redis sh -c "redis-cli --scan --pattern 'jf:img:tag:all:*' | xargs -r redis-cli DEL"
+```
+
+(`aiometadata_redis` is the Redis container's name in AIOMetadata's compose file; use yours if it differs.) Changing
+this app's thumbnail-logo, quality or size settings does not need this, because the addresses stay the same. Only a
+change to the patterns themselves does.
 
 ## Notes
 

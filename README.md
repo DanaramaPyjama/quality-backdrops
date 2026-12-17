@@ -8,6 +8,7 @@
 <summary><strong>Changelog</strong></summary>
 
 **17 December 2026**
+- **Docs:** added how to clear AIOMetadata's cached image addresses after changing its URL patterns (in the advanced reference).
 - **Bigger thumbnail logos, top-right:** on thumbnails the logo is larger and sits in the top-right corner, and the empty
   space around logos is now trimmed so small-looking logos (for example Sword Art Online) show at a proper size.
   Existing thumbnails with a logo are rebuilt automatically.
