@@ -196,7 +196,8 @@ Environment variables override the file.
 | `THUMB_WIDTH` | 780 | Thumbnail width in pixels |
 | `THUMB_QUALITY` | 85 | Thumbnail JPEG quality |
 | `THUMB_DIFFERENT` | true | Backdrop thumbnail is a different picture from the backdrop. `false` just shrinks the backdrop. Also in the Settings tab. (Cover thumbnails are always the same picture; see [Covers](#covers-thumbnails-and-logos)) |
-| `COVER_LOGO` | false | Put the title's logo in the top-left corner of the full-size cover. Also in the Settings tab |
+| `COVER_LOGO` | false | Put the title's logo in the top-left corner of the full-size collection cover. Also in the Settings tab |
+| `THUMB_LOGO` | false | Put the title's logo on thumbnails, for both collections (`/collection-covers/`) and titles (`/landscape-thumbs/`). Never on `/background/`. Also in the Settings tab |
 | `BACKDROP_FANART` | true | Use fanart.tv when `FANART_API_KEY` is set |
 | `BACKDROP_TVDB_MOVIES` | true | Movies: also compare TVDB artwork (found through the IMDb id) |
 | `BACKDROP_PREFER_TEXTLESS` | true | Textless art always beats art with a title on it |
@@ -341,7 +342,11 @@ own 48-hour clock), but never a list's cover and thumbnail apart.
 - **Logo (`COVER_LOGO`):** the full-size cover gets the title's logo in the top-left corner, over a soft
   shadow so it stays readable on bright pictures. The logo is taken from TMDB (English first, then textless,
   PNG only) and kept in `/data/logos/`. The logo is at most 26% of the width and 20% of the height. Titles with
-  no logo get the plain picture, and the next look for one happens after 3 days. Thumbnails never get a logo.
+  no logo get the plain picture, and the next look for one happens after 3 days.
+- **Logo on thumbnails (`THUMB_LOGO`):** the same logo, in the same corner, on collection thumbnails and on title
+  thumbnails. Title backgrounds (`/background/`) never get one. Switching it rebuilds title thumbnails in the
+  background using the same picture each already has (hand-picked thumbnails stay hand-picked). If TMDB can't be
+  reached when a title thumbnail is built, it is built plain and retried on the next pass.
   If TMDB can't be reached when the cover is first built, the plain picture is served and the logo is tried
   again within a few minutes. Switching the setting rebuilds covers the next time they are requested.
 - The finished files live in `/data/coverout/`; they are rebuilt on demand if deleted.

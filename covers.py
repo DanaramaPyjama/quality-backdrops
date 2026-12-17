@@ -45,7 +45,7 @@ ENV_MAP = {
     "FANART_CLIENT_KEY": "fanart_client_key", "BACKDROP_FANART": "backdrop_fanart",
     "CACHE_MAX_MB": "cache_max_mb", "BACKDROP_MAX_MB": "backdrop_max_mb",
     "BACKDROP_CHECK_HOURS": "backdrop_check_hours", "THUMBS_ENABLED": "thumbs_enabled",
-    "BACKDROP_MAX_WIDTH": "backdrop_max_width", "COVER_MAX_WIDTH": "cover_max_width", "THUMB_WIDTH": "thumb_width", "THUMB_QUALITY": "thumb_quality", "THUMB_DIFFERENT": "thumb_different", "COVER_LOGO": "cover_logo",
+    "BACKDROP_MAX_WIDTH": "backdrop_max_width", "COVER_MAX_WIDTH": "cover_max_width", "THUMB_WIDTH": "thumb_width", "THUMB_QUALITY": "thumb_quality", "THUMB_DIFFERENT": "thumb_different", "COVER_LOGO": "cover_logo", "THUMB_LOGO": "thumb_logo",
     "JELLYFIN_URL": "jellyfin_url", "JELLYFIN_USER": "jellyfin_user", "JELLYFIN_PASSWORD": "jellyfin_password",
 }
 
@@ -71,7 +71,7 @@ def load_config():
         if k in cfg:
             cfg[k] = _num(cfg[k])
     for k in ("fallback_to_tmdb", "backdrops_enabled", "backdrop_prefetch", "backdrop_on_demand",
-              "backdrop_best_of_both", "backdrop_prefer_textless", "backdrop_tvdb_movies", "backdrop_fanart", "thumbs_enabled", "thumb_different", "cover_logo"):
+              "backdrop_best_of_both", "backdrop_prefer_textless", "backdrop_tvdb_movies", "backdrop_fanart", "thumbs_enabled", "thumb_different", "cover_logo", "thumb_logo"):
         if isinstance(cfg.get(k), str):
             cfg[k] = cfg[k].strip().lower() not in ("0", "false", "no", "off", "")
     # LISTS env: "key=username/slug" entries separated by newlines or commas
@@ -111,6 +111,7 @@ def load_config():
     cfg.setdefault("thumbs_enabled", True)           # small /landscape-thumbs/... images (needs Pillow)
     cfg.setdefault("thumb_width", 780)               # thumbnail width in pixels
     cfg.setdefault("thumb_quality", 85)              # JPEG quality of thumbnails
+    cfg.setdefault("thumb_logo", False)              # put the title's logo on thumbnails (collections and titles)
     cfg.setdefault("cover_logo", False)              # put the title's logo on the full-size cover (top-left)
     cfg.setdefault("thumb_different", True)          # thumbnail = a different picture than the backdrop
     cfg.setdefault("cache_seconds", 900)         # 0 = always revalidate (no-cache)
@@ -213,7 +214,7 @@ class jf_ctx:
     def __exit__(self, *a):
         _CTX.pid = self.prev
 
-OPT_ENV = {k: CFG.get(k) for k in ("backdrop_max_width", "cover_max_width", "thumb_different", "cover_logo")}   # defaults from env / config
+OPT_ENV = {k: CFG.get(k) for k in ("backdrop_max_width", "cover_max_width", "thumb_different", "cover_logo", "thumb_logo")}   # defaults from env / config
 WIDTH_CHOICES = (0, 3840, 2560, 1920, 1280)        # 0 = no limit
 OPT_CHOICES = {"backdrop_max_width": WIDTH_CHOICES, "cover_max_width": WIDTH_CHOICES}
 
@@ -237,13 +238,15 @@ def options_save(body):
             if v not in allowed:
                 raise ValueError(f"{k} must be one of {list(allowed)}")
             o[k] = v
-    for k in ("thumb_different", "cover_logo"):
+    for k in ("thumb_different", "cover_logo", "thumb_logo"):
         if k in body:
             o[k] = bool(body[k])
     changed = {k: v for k, v in o.items() if CFG.get(k) != v}
     SETTINGS["options"] = o
     settings_save()
     apply_options()
+    if "thumb_logo" in changed and CFG.get("backdrops_enabled"):
+        bd_kick()                                          # title thumbnails are rebuilt with / without the logo
     return {"options": options_view(), "changed": sorted(changed)}
 
 def options_view():
@@ -822,7 +825,7 @@ def fetch_logo(it):
     os.replace(tmp, p)
     return p
 
-def _with_logo(data, logo_path):
+def _with_logo(data, logo_path, quality=92):
     """The picture with the logo in the top-left corner (up to 26% of the width / 20% of the height), over a soft shadow."""
     im = Image.open(io.BytesIO(data)).convert("RGBA")
     lg = Image.open(logo_path).convert("RGBA")
@@ -839,7 +842,7 @@ def _with_logo(data, logo_path):
     im.alpha_composite(dark, (m - pad, m - pad))
     im.alpha_composite(lg, (m, m))
     out = io.BytesIO()
-    im.convert("RGB").save(out, "JPEG", quality=92, optimize=True, progressive=True)
+    im.convert("RGB").save(out, "JPEG", quality=int(quality), optimize=True, progressive=True)
     return out.getvalue()
 
 def cover_outputs(key):
@@ -852,7 +855,7 @@ def cover_outputs(key):
     if not HAVE_PIL:
         return src, src, "x"
     tag = hashlib.sha1("|".join(str(x) for x in (st["file"], int(st.get("picked_at", 0)), bool(CFG.get("cover_logo")),
-                       CFG["thumb_width"], CFG["thumb_quality"], st.get("thumb_custom"))).encode()).hexdigest()[:10]
+                       CFG["thumb_width"], CFG["thumb_quality"], st.get("thumb_custom"), bool(CFG.get("thumb_logo")))).encode()).hexdigest()[:10]
     d = OUT / key
     full, thumb, mark = d / f"{tag}_full.jpg", d / f"{tag}_thumb.jpg", d / f"{tag}.plain"
     key_t = f"{key}/{tag}"
@@ -866,19 +869,28 @@ def cover_outputs(key):
                 data = src.read_bytes()
                 made_full = None
                 temporary = False
-                if CFG.get("cover_logo"):
+                lp = None
+                if CFG.get("cover_logo") or CFG.get("thumb_logo"):
                     it = cover_item(key, st.get("item_key") or "")
                     try:
                         lp = fetch_logo(it) if it else None
-                        if lp:
-                            made_full = _with_logo(data, lp)
                     except Transient as ex:
                         temporary = True
                         log.warning("[%s] logo not available right now: %s", key, ex)
                     except Exception as ex:
                         log.warning("[%s] logo could not be added: %s", key, ex)
+                try:
+                    if lp and CFG.get("cover_logo"):
+                        made_full = _with_logo(data, lp)
+                except Exception as ex:
+                    log.warning("[%s] logo could not be added: %s", key, ex)
                 cu = ART / st["thumb_custom"] if st.get("thumb_custom") else None
                 tdata = cu.read_bytes() if cu and cu.exists() else _shrink(data)[0]
+                try:
+                    if lp and CFG.get("thumb_logo"):
+                        tdata = _with_logo(tdata, lp, CFG["thumb_quality"])
+                except Exception as ex:
+                    log.warning("[%s] logo could not be added to the thumbnail: %s", key, ex)
                 tmp = thumb.with_suffix(".tmp")
                 tmp.write_bytes(tdata)
                 os.replace(tmp, thumb)
@@ -1308,7 +1320,8 @@ def th_needed(e):
     th = e.get("th")
     if th and (BD_DIR / th["file"]).exists():
         if th.get("pin") or th.get("bd_src") == e.get("src_id"):
-            return False
+            # up to date unless the logo setting changed since it was built (or the logo could not be fetched then)
+            return bool(th.get("logo_want")) != bool(CFG.get("thumb_logo")) or (bool(CFG.get("thumb_logo")) and th.get("logo") == "retry")
     return time.time() - e.get("th_try", 0) > 86400
 
 def th_build(it, src_id=None, pin=False):
@@ -1327,7 +1340,22 @@ def th_build(it, src_id=None, pin=False):
             _bd_store(key, cur)
     bd_data = (BD_DIR / e["file"]).read_bytes()
     chosen, data, same = None, None, False
-    if src_id:
+    old = e.get("th") or {}
+    if (not src_id and old.get("file") and (BD_DIR / old["file"]).exists()
+            and (old.get("pin") or old.get("bd_src") == e.get("src_id"))):
+        # only the logo setting changed: keep the same picture (and a hand pick stays a hand pick)
+        if old.get("same"):
+            data, same = bd_data, True
+        elif old.get("src_id"):
+            c = next((x for x in bd_cands(it)["cands"] if x["src_id"] == old["src_id"] and x["eligible"]), None)
+            if c:
+                try:
+                    data, chosen, pin = http_get(_th_url(c)), c, bool(old.get("pin"))
+                except Exception as ex:                    # the source can't be reached: choose again below
+                    log.debug("keeping the thumbnail picture failed: %s", ex)
+    if data is not None:
+        pass
+    elif src_id:
         chosen = next((x for x in bd_cands(it)["cands"] if x["src_id"] == src_id), None)
         if chosen is None:
             chosen = next((x for x in bd_cands(it, refresh=True)["cands"] if x["src_id"] == src_id), None)
@@ -1356,6 +1384,18 @@ def th_build(it, src_id=None, pin=False):
     if data is None:                                   # nothing different available: shrink the backdrop itself
         data, same = bd_data, True
     jpg, w, h = _shrink(data)
+    want_logo, logo_state = bool(CFG.get("thumb_logo")), "off"
+    if want_logo:
+        logo_state = "none"
+        try:
+            lp = fetch_logo(it)
+            if lp:
+                jpg, logo_state = _with_logo(jpg, lp, CFG["thumb_quality"]), "yes"
+        except Transient as ex:
+            logo_state = "retry"
+            log.warning("thumbnail logo for %s not available right now: %s", it.get("title"), ex)
+        except Exception as ex:
+            log.warning("thumbnail logo for %s: %s", it.get("title"), ex)
     fname = _th_file(key)
     tmp = BD_DIR / (fname + ".tmp")
     tmp.write_bytes(jpg)
@@ -1366,7 +1406,8 @@ def th_build(it, src_id=None, pin=False):
         cur["th"] = {"file": fname, "bytes": len(jpg), "width": w, "height": h, "same": same,
                      "source": (chosen or {}).get("source") or e.get("source"),
                      "src_id": (chosen or {}).get("src_id") or e.get("src_id"),
-                     "bd_src": e.get("src_id"), "checked": time.time(), **({"pin": True} if pin else {})}
+                     "bd_src": e.get("src_id"), "checked": time.time(), "logo_want": want_logo, "logo": logo_state,
+                     **({"pin": True} if pin else {})}
         _bd_store(key, cur)
     log.info("thumbnail: %s -> %dx%d, %.0f KB (%s)", it.get("title"), w, h, len(jpg) / 1024,
              "same picture as backdrop" if same else "from " + str(cur["th"]["source"]))
@@ -2672,9 +2713,10 @@ async function renderSettings() {
       <label style="margin-bottom:4px">Title thumbnails</label>
       <label class="chk" style="display:block"><input type="radio" name="o_th" value="1" ${st.options.thumb_different ? "checked" : ""}> A different picture from the backdrop, so the two look distinct</label>
       <label class="chk" style="display:block"><input type="radio" name="o_th" value="0" ${st.options.thumb_different ? "" : "checked"}> The same picture as the backdrop, just smaller</label>
-      <label style="margin:12px 0 4px">Collection covers</label>
-      <label class="chk" style="display:block"><input type="checkbox" id="o_logo" ${st.options.cover_logo ? "checked" : ""}> Put the title's logo in the top-left corner of the full-size cover</label>
-      <p style="margin:4px 0 0">Every collection cover also has a thumbnail, made from the same pick so the two always change together. It is the same picture, smaller. To use a different image of that title as the thumbnail, open the list on the Collections tab and choose one. The logo comes from TMDB; titles without one just get the plain picture. Thumbnails never get a logo.</p>
+      <label style="margin:12px 0 4px">Logos</label>
+      <label class="chk" style="display:block"><input type="checkbox" id="o_logo" ${st.options.cover_logo ? "checked" : ""}> On the full-size collection cover (top-left corner)</label>
+      <label class="chk" style="display:block"><input type="checkbox" id="o_thlogo" ${st.options.thumb_logo ? "checked" : ""}> On thumbnails, for both collections and titles (top-left corner)</label>
+      <p style="margin:4px 0 0">Every collection cover also has a thumbnail, made from the same pick so the two always change together. It is the same picture, smaller. To use a different image of that title as the thumbnail, open the list on the Collections tab and choose one. The logo comes from TMDB; titles without one just get the plain picture. Title backgrounds never get a logo.</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px"><button id="o_recheck" ${S.bdOn ? "" : "disabled"}>Apply to stored backdrops (re-check)</button>
         <button id="o_rebuild" ${S.bdOn && st.thumbs_ok ? "" : "disabled"}>Apply to thumbnails (rebuild)</button></div>
       <p style="margin:8px 0 0">Hand-picked backdrops and thumbnails are never changed. A backdrop limit uses the best image at or under that width; if every image is wider, the narrowest one is used.</p>
@@ -2745,12 +2787,13 @@ async function renderSettings() {
   };
   const impDraw = () => {
     const r = impState.res, c = r.counts, box = $("#imp_out");
-    const un = r.rows.filter(x => !x.matched).length;
+    const un = r.rows.filter(x => !x.matched).length, untick = r.rows.filter(x => x.matched && !x.ticked).length;
     box.innerHTML = `
       <p style="margin:12px 0 6px"><b>${c.folders}</b> folders found &middot; <b>${c.matched}</b> matched on your AIOMetadata server &middot; <b>${c.updated}</b> addresses changed${c.kept ? ` &middot; ${c.kept} left alone` : ""}</p>
       ${!r.jellyfin ? '<p class="err">Connect to AIOMetadata above first, so the folders can be matched to your server. The keys below are only suggestions.</p>' : un ? `<p style="color:var(--dim)">${un} folder(s) were not found on your server (shown dimmed). They still get an address using the key shown, but only work once the list exists there and is ticked.</p>` : ""}
+      ${untick ? `<p class="err" style="margin:6px 0">${untick} matched list(s) are not ticked in this app yet. Their addresses will say "unknown list" until you press <b>Tick the matched lists</b> below.</p>` : ""}
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0"><button class="primary" id="imp_dl">Download updated JSON</button>
-        <button id="imp_tick" ${c.matched ? "" : "disabled"}>Tick the ${c.matched} matched lists in this app</button></div>
+        <button id="imp_tick" ${untick ? "" : "disabled"}>${untick ? `Tick the ${untick} matched lists in this app` : "All matched lists are ticked"}</button></div>
       <table class="lt">${r.rows.map(x => `<tr class="${x.matched ? "" : "miss"}"><td style="padding-left:${8 + x.depth * 18}px">${esc(x.title)}${x.has_children ? ' <span class="b">collection</span>' : ""}${x.note ? ` <span class="b">${esc(x.note)}</span>` : ""}</td>
         <td><code>${esc(x.key)}</code></td><td style="width:90px">${x.matched ? (x.ticked ? "ticked" : "found") : "not found"}</td>
         <td style="width:170px;color:var(--dim)">cover ${esc(x.cover)} &middot; hero ${esc(x.hero)}</td></tr>`).join("")}</table>`;
@@ -2783,13 +2826,13 @@ async function renderSettings() {
   const saveOpts = async () => {
     try {
       const r = await api("/api/options", {backdrop_max_width: +$("#o_bd").value, cover_max_width: +$("#o_cv").value,
-        thumb_different: document.querySelector("input[name=o_th]:checked").value === "1", cover_logo: $("#o_logo").checked});
+        thumb_different: document.querySelector("input[name=o_th]:checked").value === "1", cover_logo: $("#o_logo").checked, thumb_logo: $("#o_thlogo").checked});
       toast(r.changed.length ? "Saved. Applies to new downloads; use the buttons to update stored images." : "Saved.");
     } catch (e) { toast(e.message, true); }
   };
   $("#o_bd").onchange = $("#o_cv").onchange = saveOpts;
   document.querySelectorAll("input[name=o_th]").forEach(x => x.onchange = saveOpts);
-  $("#o_logo").onchange = saveOpts;
+  $("#o_logo").onchange = $("#o_thlogo").onchange = saveOpts;
   $("#o_recheck").onclick = async () => { try { toast((await api("/api/maint", {action: "recheck_backdrops"})).message); } catch (e) { toast(e.message, true); } };
   $("#o_rebuild").onclick = async () => { try { toast((await api("/api/maint", {action: "rebuild_thumbs"})).message); } catch (e) { toast(e.message, true); } };
   $("#s_load").onclick = loadJf;
@@ -3679,7 +3722,7 @@ class H(BaseHTTPRequestHandler):
             thumb = parts[0] == "collection-covers"
             key = parts[1].rsplit(".", 1)[0]
             if key not in list_defs():
-                return self._send(404, b"unknown list", head=head)
+                return self._send(404, b"unknown list: tick and save it in Settings first (under the right profile)", head=head)
             # rotate lazily if due; if another thread is mid-rotation, serve the old image
             if due(key):
                 rotate(key, blocking=not STATE["lists"].get(key, {}).get("file"))
