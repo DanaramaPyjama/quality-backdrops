@@ -71,7 +71,7 @@ Open `/browse` and sign in with your `ADMIN_TOKEN`. There are four tabs.
 
 Set this up first, working from the top down.
 
-**Profile.** A profile is one AIOMetadata address with its own login and its own lists. Most people only need the
+**Profile.** A profile is one AIOMetadata UUID with its own login and its own lists. JF Users under this same UUID will be handled here too. Most people only need the
 default one. Add another to use a second AIOMetadata configuration, for example one for each person at home. Each
 profile has its own lists and keys, but they share the backdrop library and the image settings. You can rename a
 profile or delete it (deleting removes its lists and covers, not the backdrops).
