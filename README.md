@@ -117,6 +117,7 @@ you won't need most of these.
    - Thumbnails: `/landscape-thumbs/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}`
    - Covers, as each collection's **Cover image URL**: `/collection-hero/<key>.jpg`
    - Cover thumbnails: `/collection-covers/<key>.jpg` (the same pick as the cover, smaller, so the two always change together)
+   - Each list in the Settings table also has **Hero URL** and **Cover URL** buttons that copy its exact address.
 6. **Watch it work.** **Maintenance** shows progress while backdrops are fetched. The first run over a large
    library takes a while.
 

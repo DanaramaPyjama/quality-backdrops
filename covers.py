@@ -2393,7 +2393,7 @@ async function renderSettings() {
     </div>
     <div class="card wide"><h3>URL patterns</h3>
       <p>Use these in other apps. <code>{type}</code> is <code>movie</code> or <code>series</code>. ${b === location.origin ? "Set <code>BASE_URL</code> so these use your public address." : ""}</p>
-      ${[["Title background", `${b}/background/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}`], ["Title landscape thumbnail", `${b}/landscape-thumbs/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}`], ["Collection hero (full size)", `${b}/collection-hero/<key>.jpg`], ["Collection cover (thumbnail)", `${b}/collection-covers/<key>.jpg`]].map(r => `<div class="pat"><b>${r[0]}</b><code>${esc(r[1])}</code><button class="copybtn" data-copy="${esc(r[1])}">Copy</button></div>`).join("")}
+      ${[["Title background", `${b}/background/{tmdb_id}?type={type}`], ["Title landscape thumbnail", `${b}/landscape-thumbs/{tmdb_id}?type={type}`], ["Collection hero (full size)", `${b}/collection-hero/<key>.jpg`], ["Collection cover (thumbnail)", `${b}/collection-covers/<key>.jpg`]].map(r => `<div class="pat"><b>${r[0]}</b><code>${esc(r[1])}</code><button class="copybtn" data-copy="${esc(r[1])}">Copy</button></div>`).join("")}
       <p style="margin-top:8px">For one title, open it on the Titles tab: its window has the exact backdrop and thumbnail URLs to copy.</p>
     </div>`;
   document.querySelectorAll("#swrap [data-copy]").forEach(x => x.onclick = () => copyText(x.dataset.copy));
@@ -2441,9 +2441,16 @@ function drawJf() {
   $("#s_lists").innerHTML = `<table class="lt">${S.jf.map((l, n) => `<tr class="${l.missing ? "miss" : ""}">
     <td style="width:28px"><input type="checkbox" data-jf="${n}" ${l.enabled ? "checked" : ""}></td>
     <td style="padding-left:${8 + (l.depth || 0) * 18}px">${esc(l.feed ? l.name + " (feed)" : l.name)}${l.missing ? ' <span class="b">no longer in AIOMetadata</span>' : ""}</td>
-    <td style="width:260px"><input type="text" data-jfkey="${n}" value="${esc(l.key)}" spellcheck="false"></td></tr>`).join("")}</table>`;
+    <td style="width:260px"><input type="text" data-jfkey="${n}" value="${esc(l.key)}" spellcheck="false"></td>
+    <td style="width:190px;white-space:nowrap"><button class="copybtn" data-jfurl="hero:${n}" title="Full-size cover for this list">Hero URL</button> <button class="copybtn" data-jfurl="covers:${n}" title="Thumbnail for this list">Cover URL</button></td></tr>`).join("")}</table>`;
   document.querySelectorAll("[data-jf]").forEach(x => x.onchange = () => S.jf[+x.dataset.jf].enabled = x.checked);
   document.querySelectorAll("[data-jfkey]").forEach(x => x.oninput = () => S.jf[+x.dataset.jfkey].key = x.value);
+  document.querySelectorAll("[data-jfurl]").forEach(x => x.onclick = () => {
+    const [kind, n] = x.dataset.jfurl.split(":"), l = S.jf[+n], key = (l.key || "").trim();
+    if (!key) { toast("Give this list a key first", true); return; }
+    copyText(`${S.base}/${kind === "hero" ? "collection-hero" : "collection-covers"}/${key}.jpg`);
+    if (!l.enabled || !l.saved) toast("Copied. It only works once this list is ticked and saved.");
+  });
 }
 async function saveJf() {
   const bt = $("#s_save"); bt.disabled = true;
