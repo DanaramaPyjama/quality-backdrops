@@ -8,6 +8,8 @@
 <summary><strong>Changelog</strong></summary>
 
 **17 December 2026**
+- **Logos always top-right:** the logo on the full-size collection cover now sits in the top-right corner too, like thumbnails.
+  Covers and thumbnails that have a logo are rebuilt automatically.
 - **Continue Watching:** a third built-in row next to Next Up and Upcoming. The three are listed first in the Titles tab's
   list filter. (Continue Watching only appears if your server provides it.)
 - **Docs:** added how to clear AIOMetadata's cached image addresses after changing its URL patterns (in the advanced reference).
@@ -18,7 +20,7 @@
 - **Profiles:** connect more than one AIOMetadata address (its own login, lists and keys). Everything else is shared.
 - **JSON import and export:** choose an AIOMetadata collections export and the app fills in every cover and hero address, ready to import back.
 - **Collection thumbnails:** every collection cover now has a thumbnail made from the same pick, so the two always change together.
-- **Optional title logo** in the top-left corner of the full-size collection cover.
+- **Optional title logo** in the top-right corner of the full-size collection cover.
 - **Keys:** *Reset keys to suggested* (a list keeps its cover when its key changes) and *Remove lists that are no longer in AIOMetadata*.
 - **Hero URL / Cover URL buttons** on every list in Settings.
 - **New addresses** (the old ones no longer work): `/collection-hero/<key>.jpg`, `/collection-covers/<key>.jpg`, `/background/...`, `/landscape-thumbs/...`. The title patterns now include the IMDb and TVDB ids.
@@ -85,10 +87,9 @@ shown again.
   limit. Changes apply to images fetched from now on; the buttons below the settings update what's already stored.
 - **Title thumbnails:** either a different picture from the backdrop (so a title looks different in a row and on
   its page), or the same picture made smaller.
-- **Logos:** optionally put the title's logo in the top-left corner of the full-size collection cover, and/or in the
-  top-right corner of thumbnails (both collection thumbnails and title thumbnails; top-right so it doesn't clash with
-  the badge some apps draw top-left). Titles without a logo get the plain picture, and
-  title backgrounds never get a logo. Turning the thumbnail option on or off rebuilds the thumbnails you already
+- **Logos:** optionally put the title's logo in the top-right corner of the full-size collection cover, and/or of
+  thumbnails (both collection thumbnails and title thumbnails). It's always top-right, so it doesn't clash with the
+  badge some apps draw top-left. Titles without a logo get the plain picture, and title backgrounds never get a logo. Turning the thumbnail option on or off rebuilds the thumbnails you already
   have, keeping the same pictures (and any you picked by hand).
 
 **Lists.** Press **Load lists** to read your collections and lists from AIOMetadata.

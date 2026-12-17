@@ -18,7 +18,7 @@ services:
       # BACKDROP_MAX_WIDTH: 0                 # 0 = best available; or 3840, 2560, 1920, 1280
       # COVER_MAX_WIDTH: 1280                 # covers: 0 = original; or 3840, 2560, 1920, 1280
       # THUMB_DIFFERENT: "true"               # false = backdrop thumbnail is the backdrop, made smaller
-      # COVER_LOGO: "false"                  # true = title logo in the top-left of full-size collection covers
+      # COVER_LOGO: "false"                  # true = title logo in the top-right of full-size collection covers
       # THUMB_LOGO: "false"                  # true = title logo (top-right) on thumbnails too (collections and titles, never backgrounds)
 
       # --- Public address and admin ----------------------------------------

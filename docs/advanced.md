@@ -60,7 +60,7 @@ you won't need most of these. Every setting is listed in full under [All variabl
 | `COVER_MAX_WIDTH` | 1280 | Largest cover width, same choices; `0` = original (also in Settings) |
 | `THUMBS_ENABLED` | true | Make small thumbnails at `/landscape-thumbs/...` |
 | `THUMB_DIFFERENT` | true | Backdrop thumbnail is a different picture from the backdrop; `false` = same, smaller (also in Settings) |
-| `COVER_LOGO` | false | Put the title's logo in the top-left corner of the full-size cover (also in Settings) |
+| `COVER_LOGO` | false | Put the title's logo in the top-right corner of the full-size cover (also in Settings) |
 | `THUMB_WIDTH` / `THUMB_QUALITY` | 780 / 85 | Thumbnail size and JPEG quality |
 | `CACHE_SECONDS` | 900 | How long apps may cache a cover. `0` = always check for a new one |
 | `BACKDROP_CACHE_SECONDS` | 86400 | How long apps may cache a backdrop |
@@ -203,7 +203,7 @@ Environment variables override the file.
 | `THUMB_WIDTH` | 780 | Thumbnail width in pixels |
 | `THUMB_QUALITY` | 85 | Thumbnail JPEG quality |
 | `THUMB_DIFFERENT` | true | Backdrop thumbnail is a different picture from the backdrop. `false` just shrinks the backdrop. Also in the Settings tab. (Cover thumbnails are always the same picture; see [Covers](#covers-thumbnails-and-logos)) |
-| `COVER_LOGO` | false | Put the title's logo in the top-left corner of the full-size collection cover. Also in the Settings tab |
+| `COVER_LOGO` | false | Put the title's logo in the top-right corner of the full-size collection cover. Also in the Settings tab |
 | `THUMB_LOGO` | false | Put the title's logo on thumbnails, for both collections (`/collection-covers/`) and titles (`/landscape-thumbs/`). Never on `/background/`. Also in the Settings tab |
 | `BACKDROP_FANART` | true | Use fanart.tv when `FANART_API_KEY` is set |
 | `BACKDROP_TVDB_MOVIES` | true | Movies: also compare TVDB artwork (found through the IMDb id) |
@@ -346,13 +346,13 @@ own 48-hour clock), but never a list's cover and thumbnail apart.
   current cover and press **Use as thumbnail** on another image. It lasts until the cover changes to another
   title (or you press **Thumbnail: same as cover**), so the two never show different titles.
   There is no global "different thumbnail" setting for covers, on purpose.
-- **Logo (`COVER_LOGO`):** the full-size cover gets the title's logo in the top-left corner, over a soft
+- **Logo (`COVER_LOGO`):** the full-size cover gets the title's logo in the top-right corner (apps often draw a badge top-left), over a soft
   shadow so it stays readable on bright pictures. The logo is taken from TMDB (English first, then textless,
   PNG only) and kept in `/data/logos/`. The logo is at most 26% of the width and 20% of the height (its transparent
   padding is trimmed first). Titles with
   no logo get the plain picture, and the next look for one happens after 3 days.
 - **Logo on thumbnails (`THUMB_LOGO`):** the same logo on collection thumbnails and on title thumbnails, in the
-  **top-right** corner (apps often draw a badge top-left) and larger than on the full-size cover: at most 38% of the
+  same top-right corner and larger than on the full-size cover: at most 38% of the
   width and 30% of the height. The transparent padding many TMDB logos have is trimmed before sizing, so a logo that
   looks small no longer stays small. Thumbnails built with an earlier layout are rebuilt automatically. Title backgrounds (`/background/`) never get one. Switching it rebuilds title thumbnails in the
   background using the same picture each already has (hand-picked thumbnails stay hand-picked). If TMDB can't be

@@ -112,7 +112,7 @@ def load_config():
     cfg.setdefault("thumb_width", 780)               # thumbnail width in pixels
     cfg.setdefault("thumb_quality", 85)              # JPEG quality of thumbnails
     cfg.setdefault("thumb_logo", False)              # put the title's logo on thumbnails (collections and titles)
-    cfg.setdefault("cover_logo", False)              # put the title's logo on the full-size cover (top-left)
+    cfg.setdefault("cover_logo", False)              # put the title's logo on the full-size cover (top-right)
     cfg.setdefault("thumb_different", True)          # thumbnail = a different picture than the backdrop
     cfg.setdefault("cache_seconds", 900)         # 0 = always revalidate (no-cache)
     cfg.setdefault("min_backdrop_width", 1280)
@@ -767,7 +767,7 @@ def cover_thumb_url(key):
     return f"{CFG['base_url'].rstrip('/')}/collection-covers/{key}.jpg"
 
 # --------------------------------------------------------------------------- cover files: full size + thumbnail
-# A list's cover is one pick. The full-size cover (optionally with the title's logo in the top-left corner) and
+# A list's cover is one pick. The full-size cover (optionally with the title's logo in the top-right corner) and
 # the thumbnail are both made from that pick, so they always change at the same moment. The thumbnail is just the
 # same picture, smaller, unless you chose a different image of the same title by hand.
 OUT = DATA / "coverout"
@@ -825,11 +825,11 @@ def fetch_logo(it):
     os.replace(tmp, p)
     return p
 
-LOGO_V = 2                                           # bump when logo size/position rules change: rebuilds thumbnails that have one
+LOGO_V = 3                                           # bump when logo size/position rules change: rebuilds thumbnails that have one
 
 def _with_logo(data, logo_path, quality=92, thumb=False):
-    """The picture with the title's logo over a soft shadow. Full-size covers: top-left corner, up to 26% of the
-    width / 20% of the height. Thumbnails: top-right corner (a badge often sits top-left), up to 38% / 30%.
+    """The picture with the title's logo in the top-right corner (a badge often sits top-left) over a soft shadow.
+    Full-size covers: up to 26% of the width / 20% of the height. Thumbnails: up to 38% / 30%.
     Transparent padding around the logo is trimmed first, so the size limits apply to the visible logo."""
     im = Image.open(io.BytesIO(data)).convert("RGBA")
     lg = Image.open(logo_path).convert("RGBA")
@@ -842,7 +842,7 @@ def _with_logo(data, logo_path, quality=92, thumb=False):
     lg = lg.resize((max(1, round(lg.width * scale)), max(1, round(lg.height * scale))), Image.Resampling.LANCZOS)
     m = round(W * 0.04)
     pad = max(4, round(W * 0.012))
-    x = W - m - lg.width if thumb else m
+    x = W - m - lg.width
     shadow = Image.new("L", (lg.width + 2 * pad, lg.height + 2 * pad), 0)
     shadow.paste(lg.getchannel("A").point(lambda a: int(a * 0.6)), (pad, pad + max(1, pad // 3)))
     shadow = shadow.filter(ImageFilter.GaussianBlur(max(1, pad / 3)))
@@ -2747,7 +2747,7 @@ async function renderSettings() {
       <label class="chk" style="display:block"><input type="radio" name="o_th" value="1" ${st.options.thumb_different ? "checked" : ""}> A different picture from the backdrop, so the two look distinct</label>
       <label class="chk" style="display:block"><input type="radio" name="o_th" value="0" ${st.options.thumb_different ? "" : "checked"}> The same picture as the backdrop, just smaller</label>
       <label style="margin:12px 0 4px">Logos</label>
-      <label class="chk" style="display:block"><input type="checkbox" id="o_logo" ${st.options.cover_logo ? "checked" : ""}> On the full-size collection cover (top-left corner)</label>
+      <label class="chk" style="display:block"><input type="checkbox" id="o_logo" ${st.options.cover_logo ? "checked" : ""}> On the full-size collection cover (top-right corner)</label>
       <label class="chk" style="display:block"><input type="checkbox" id="o_thlogo" ${st.options.thumb_logo ? "checked" : ""}> On thumbnails, for both collections and titles (top-right corner)</label>
       <p style="margin:4px 0 0">Every collection cover also has a thumbnail, made from the same pick so the two always change together. It is the same picture, smaller. To use a different image of that title as the thumbnail, open the list on the Collections tab and choose one. The logo comes from TMDB; titles without one just get the plain picture. Title backgrounds never get a logo.</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px"><button id="o_recheck" ${S.bdOn ? "" : "disabled"}>Apply to stored backdrops (re-check)</button>
