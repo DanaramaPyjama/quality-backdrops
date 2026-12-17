@@ -118,6 +118,9 @@ you won't need most of these.
    - Covers, as each collection's **Cover image URL**: `/collection-hero/<key>.jpg`
    - Cover thumbnails: `/collection-covers/<key>.jpg` (the same pick as the cover, smaller, so the two always change together)
    - Each list in the Settings table also has **Hero URL** and **Cover URL** buttons that copy its exact address.
+   - **Shortcut:** if you've already set up your collections in AIOMetadata, export them and choose the file under
+     **Import an AIOMetadata export** in Settings. The app fills in every cover and hero address for you and gives
+     you back an updated file to import into AIOMetadata. It can also tick the matching lists.
 6. **Watch it work.** **Maintenance** shows progress while backdrops are fetched. The first run over a large
    library takes a while.
 

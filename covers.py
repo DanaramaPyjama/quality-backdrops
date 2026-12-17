@@ -1748,6 +1748,93 @@ def jf_save_lists(body):
         threading.Thread(target=_rotate_many, args=(added,), daemon=True).start()
     return {"saved": len(new), "enabled": len(used), "started": added}
 
+# ---- import an AIOMetadata collections export: fill in the cover and hero addresses for every folder
+def _norm_name(t):
+    return re.sub(r"\s+", " ", str(t or "").strip()).lower()
+
+def aiom_import(text, base, mode="all", discovered=None):
+    """Read an AIOMetadata 'collections' export and return it with this app's cover (thumbnail) and hero
+    (full size) address set on every folder. Nothing is stored. `discovered` are the rows from jf_discover_view().
+    mode 'all' replaces every address; 'empty' only fills empty ones and ones that already point at this app."""
+    try:
+        doc = json.loads(text)
+    except (TypeError, ValueError):
+        raise ValueError("that file is not valid JSON")
+    if not isinstance(doc, dict) or doc.get("exportType") != "aiometadataCollections" or not isinstance(doc.get("entries"), list):
+        raise ValueError("this does not look like an AIOMetadata collections export (exportType should be aiometadataCollections)")
+    if doc.get("exportVersion") != 1:
+        raise ValueError(f"this export is version {doc.get('exportVersion')}, and only version 1 is supported so far")
+    base = str(base or "").strip().rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        raise ValueError("the address of this app must start with http:// or https://")
+    if mode not in ("all", "empty"):
+        raise ValueError("mode must be 'all' or 'empty'")
+    found = {}
+    for r in discovered or []:
+        if not r.get("feed") and not r.get("missing"):
+            found.setdefault(_norm_name(r.get("rel")), r)
+    used = {l["key"] for l in CFG["lists"]}
+    rows, counts = [], {"folders": 0, "matched": 0, "updated": 0, "kept": 0}
+
+    def put(f, field, new):
+        old = f.get(field)
+        if mode == "empty" and old and not str(old).startswith(base + "/"):
+            counts["kept"] += 1
+            return "kept"
+        if old == new:
+            return "same"
+        f[field] = new
+        counts["updated"] += 1
+        return "updated"
+
+    def visit(folders, parent, depth):
+        for f in folders:
+            if not isinstance(f, dict):
+                continue
+            title = str(f.get("title") or "").strip()
+            rel = f"{parent}/{title}" if parent else title
+            row = found.get(_norm_name(rel))
+            note = ""
+            if row and row["key"] not in used:
+                key, matched = row["key"], True
+            else:
+                if row:
+                    note = "another folder has the same name at this level"
+                base_key, key, c = _slug(rel), _slug(rel), 2
+                while key in used or key in {r["key"] for r in found.values()}:
+                    key, c = f"{base_key}-{c}", c + 1
+                matched = False
+            used.add(key)
+            counts["folders"] += 1
+            counts["matched"] += matched
+            cov = put(f, "coverImageUrl", f"{base}/collection-covers/{key}.jpg")
+            her = put(f, "heroBackdropUrl", f"{base}/collection-hero/{key}.jpg")
+            rows.append({"depth": depth, "title": title or "(no name)", "rel": rel, "key": key, "matched": matched,
+                         "ticked": bool(matched and row.get("enabled")), "cover": cov, "hero": her,
+                         "has_children": bool(f.get("folders")), "note": note})
+            visit(f.get("folders") or [], rel, depth + 1)
+    for e in doc["entries"]:
+        if isinstance(e, dict):
+            visit(e.get("folders") or [], "", 0)
+    return {"rows": rows, "counts": counts, "jellyfin": bool(discovered),
+            "output": json.dumps(doc, indent=2, ensure_ascii=False)}
+
+def aiom_import_run(body):
+    text = body.get("text")
+    try:
+        disc = jf_discover_view()["lists"] if jf_conf()["url"] else []
+    except Exception as ex:
+        log.warning("import: could not read your AIOMetadata server: %s", ex)
+        disc = []
+    res = aiom_import(text, body.get("base") or CFG["base_url"], str(body.get("mode") or "all"), disc)
+    if body.get("tick"):
+        want = {r["key"] for r in res["rows"] if r["matched"]}
+        lists = [{"path": r["path"], "key": r["key"], "enabled": bool(r.get("enabled")) or r["key"] in want}
+                 for r in disc if r.get("path")]
+        res["ticked"] = jf_save_lists({"lists": lists})
+        res["output"] = None                              # nothing to download from this call
+    return res
+
 def settings_view():
     c = jf_conf()
     return {"jellyfin": {"url": c["url"], "user": c["user"], "has_password": bool(c["password"]),
@@ -2391,9 +2478,16 @@ async function renderSettings() {
         <button id="s_all" class="hide">Select all</button><button id="s_none" class="hide">Select none</button><button class="primary hide" id="s_save">Save lists</button></div>
       <div id="s_lists"></div>
     </div>
+    <div class="card wide"><h3>Import an AIOMetadata export</h3>
+      <p>In AIOMetadata, export your collections, then choose that file here. The app finds each folder on your server and fills in its <b>cover</b> (thumbnail) and <b>hero</b> (full-size) address, ready to import back into AIOMetadata. Nothing is saved from the file itself.</p>
+      <input type="file" id="imp_file" accept=".json,.txt,application/json,text/plain">
+      <label class="chk" style="display:block;margin-top:8px"><input type="radio" name="imp_mode" value="all" checked> Replace every cover and hero address</label>
+      <label class="chk" style="display:block"><input type="radio" name="imp_mode" value="empty"> Only fill empty ones, and ones that already point at this app (leave any other address alone)</label>
+      <div id="imp_out"></div>
+    </div>
     <div class="card wide"><h3>URL patterns</h3>
       <p>Use these in other apps. <code>{type}</code> is <code>movie</code> or <code>series</code>. ${b === location.origin ? "Set <code>BASE_URL</code> so these use your public address." : ""}</p>
-      ${[["Title background", `${b}/background/{tmdb_id}?type={type}`], ["Title landscape thumbnail", `${b}/landscape-thumbs/{tmdb_id}?type={type}`], ["Collection hero (full size)", `${b}/collection-hero/<key>.jpg`], ["Collection cover (thumbnail)", `${b}/collection-covers/<key>.jpg`]].map(r => `<div class="pat"><b>${r[0]}</b><code>${esc(r[1])}</code><button class="copybtn" data-copy="${esc(r[1])}">Copy</button></div>`).join("")}
+      ${[["Title background", `${b}/background/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}`], ["Title landscape thumbnail", `${b}/landscape-thumbs/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}`], ["Collection hero (full size)", `${b}/collection-hero/<key>.jpg`], ["Collection cover (thumbnail)", `${b}/collection-covers/<key>.jpg`]].map(r => `<div class="pat"><b>${r[0]}</b><code>${esc(r[1])}</code><button class="copybtn" data-copy="${esc(r[1])}">Copy</button></div>`).join("")}
       <p style="margin-top:8px">For one title, open it on the Titles tab: its window has the exact backdrop and thumbnail URLs to copy.</p>
     </div>`;
   document.querySelectorAll("#swrap [data-copy]").forEach(x => x.onclick = () => copyText(x.dataset.copy));
@@ -2405,6 +2499,48 @@ async function renderSettings() {
     } catch (e) { $("#s_status").textContent = ""; toast(e.message, true); }
     bt.disabled = false;
   };
+  const impState = {text: "", name: "", res: null};
+  const impRun = async (tick) => {
+    const mode = document.querySelector("input[name=imp_mode]:checked").value;
+    return api("/api/aiom_import", {text: impState.text, base: S.base, mode, tick: !!tick});
+  };
+  const impDraw = () => {
+    const r = impState.res, c = r.counts, box = $("#imp_out");
+    const un = r.rows.filter(x => !x.matched).length;
+    box.innerHTML = `
+      <p style="margin:12px 0 6px"><b>${c.folders}</b> folders found &middot; <b>${c.matched}</b> matched on your AIOMetadata server &middot; <b>${c.updated}</b> addresses changed${c.kept ? ` &middot; ${c.kept} left alone` : ""}</p>
+      ${!r.jellyfin ? '<p class="err">Connect to AIOMetadata above first, so the folders can be matched to your server. The keys below are only suggestions.</p>' : un ? `<p style="color:var(--dim)">${un} folder(s) were not found on your server (shown dimmed). They still get an address using the key shown, but only work once the list exists there and is ticked.</p>` : ""}
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0"><button class="primary" id="imp_dl">Download updated JSON</button>
+        <button id="imp_tick" ${c.matched ? "" : "disabled"}>Tick the ${c.matched} matched lists in this app</button></div>
+      <table class="lt">${r.rows.map(x => `<tr class="${x.matched ? "" : "miss"}"><td style="padding-left:${8 + x.depth * 18}px">${esc(x.title)}${x.has_children ? ' <span class="b">collection</span>' : ""}${x.note ? ` <span class="b">${esc(x.note)}</span>` : ""}</td>
+        <td><code>${esc(x.key)}</code></td><td style="width:90px">${x.matched ? (x.ticked ? "ticked" : "found") : "not found"}</td>
+        <td style="width:170px;color:var(--dim)">cover ${esc(x.cover)} &middot; hero ${esc(x.hero)}</td></tr>`).join("")}</table>`;
+    $("#imp_dl").onclick = () => {
+      const a = document.createElement("a"), nm = impState.name.replace(/\.(json|txt)$/i, "") + "-updated.json";
+      a.href = URL.createObjectURL(new Blob([r.output], {type: "application/json"})); a.download = nm; document.body.appendChild(a); a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+    };
+    $("#imp_tick").onclick = async () => {
+      $("#imp_tick").disabled = true;
+      try {
+        const t = await impRun(true);
+        toast(`Ticked and saved. ${t.ticked.enabled} list(s) enabled${t.ticked.started.length ? "; picking their first covers now" : ""}.`);
+        setTimeout(refreshData, 3000); setTimeout(refreshData, 15000);
+        impState.res = await impRun(false); impDraw(); loadJf && S.jf.length && loadJf();
+      } catch (e) { toast(e.message, true); $("#imp_tick").disabled = false; }
+    };
+  };
+  const impLoad = async () => {
+    if (!impState.text) return;
+    $("#imp_out").innerHTML = '<p style="color:var(--dim)">Reading...</p>';
+    try { impState.res = await impRun(false); impDraw(); }
+    catch (e) { $("#imp_out").innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+  };
+  $("#imp_file").onchange = async () => {
+    const f = $("#imp_file").files[0]; if (!f) return;
+    impState.name = f.name; impState.text = await f.text(); impLoad();
+  };
+  document.querySelectorAll("input[name=imp_mode]").forEach(x => x.onchange = impLoad);
   const saveOpts = async () => {
     try {
       const r = await api("/api/options", {backdrop_max_width: +$("#o_bd").value, cover_max_width: +$("#o_cv").value,
@@ -3086,7 +3222,10 @@ class H(BaseHTTPRequestHandler):
             body = {}
             if method == "POST":
                 n = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+                limit = 8 * 1048576 if name == "aiom_import" else 65536      # an export can be a few hundred KB
+                if n > limit:
+                    raise ValueError("that file is too large")
+                body = json.loads(self.rfile.read(n) or b"{}")
             if method == "GET" and name == "settings":
                 return self._json(200, settings_view())
             if method == "POST" and name == "options":
@@ -3095,6 +3234,8 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, jf_connect(body))
             if method == "GET" and name == "jf_discover":
                 return self._json(200, jf_discover_view())
+            if method == "POST" and name == "aiom_import":
+                return self._json(200, aiom_import_run(body))
             if method == "POST" and name == "jf_lists":
                 return self._json(200, jf_save_lists(body))
             if method == "GET" and name == "progress":

@@ -248,6 +248,23 @@ own 48-hour clock), but never a list's cover and thumbnail apart.
   again within a few minutes. Switching the setting rebuilds covers the next time they are requested.
 - The finished files live in `/data/coverout/`; they are rebuilt on demand if deleted.
 
+### Importing an AIOMetadata export
+
+In Settings, **Import an AIOMetadata export** reads a collections export from AIOMetadata (the JSON file with
+`exportType: aiometadataCollections`, version 1) and returns the same file with every folder's
+`coverImageUrl` set to `/collection-covers/<key>.jpg` and `heroBackdropUrl` set to `/collection-hero/<key>.jpg`.
+
+- **Matching:** each folder is matched to a list or collection on your AIOMetadata server by its name path
+  (for example `Film/Watchlist`; the library name is not part of the path). A key you have already saved is
+  kept. A new one is made from the path (`film-watchlist`), so two lists called "Watchlist" in different
+  collections never share a key. Folders not found on your server still get an address using the key shown.
+- **Modes:** *Replace every address* overwrites all of them. *Only fill empty ones* also updates addresses that
+  already point at this app (for example the old `/cover/...` paths) but leaves any other address alone.
+- **Tick the matched lists** saves them in the lists table, with those keys, and starts picking their covers.
+- The file is processed in the request and never stored. It is sent to the app (up to 8 MB), so keep the app
+  on a trusted network. The top-level entry's own `backdropImageUrl` is not touched. Running the import again
+  on its own output changes nothing.
+
 ### Using the images from other web apps
 
 `/collection-hero/...`, `/collection-covers/...`, `/background/...` and `/landscape-thumbs/...` send CORS headers (`Access-Control-Allow-Origin: *`), so a web
