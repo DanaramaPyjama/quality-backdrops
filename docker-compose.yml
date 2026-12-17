@@ -17,7 +17,8 @@ services:
       # --- Image quality: also in /browse > Settings (that wins over these) ---
       # BACKDROP_MAX_WIDTH: 0                 # 0 = best available; or 3840, 2560, 1920, 1280
       # COVER_MAX_WIDTH: 1280                 # covers: 0 = original; or 3840, 2560, 1920, 1280
-      # THUMB_DIFFERENT: "true"               # false = thumbnail is the backdrop, made smaller
+      # THUMB_DIFFERENT: "true"               # false = backdrop thumbnail is the backdrop, made smaller
+      # COVER_LOGO: "false"                  # true = title logo in the top-left of full-size covers
 
       # --- Public address and admin ----------------------------------------
       BASE_URL: https://covers.example.com   # only used to display links

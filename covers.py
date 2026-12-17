@@ -17,7 +17,7 @@ Commands:
   covers.py probe              show the raw shape of MDBList's Next Up / Upcoming feeds
   covers.py backdrops          one best-quality backdrop pass (prefer POST /backdrops/run while serving)
 """
-import io, json, os, random, re, sys, time, threading, logging, hashlib, hmac
+import io, json, os, shutil, random, re, sys, time, threading, logging, hashlib, hmac
 from concurrent.futures import ThreadPoolExecutor
 import urllib.request, urllib.parse, urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -45,7 +45,7 @@ ENV_MAP = {
     "FANART_CLIENT_KEY": "fanart_client_key", "BACKDROP_FANART": "backdrop_fanart",
     "CACHE_MAX_MB": "cache_max_mb", "BACKDROP_MAX_MB": "backdrop_max_mb",
     "BACKDROP_CHECK_HOURS": "backdrop_check_hours", "THUMBS_ENABLED": "thumbs_enabled",
-    "BACKDROP_MAX_WIDTH": "backdrop_max_width", "COVER_MAX_WIDTH": "cover_max_width", "THUMB_WIDTH": "thumb_width", "THUMB_QUALITY": "thumb_quality", "THUMB_DIFFERENT": "thumb_different",
+    "BACKDROP_MAX_WIDTH": "backdrop_max_width", "COVER_MAX_WIDTH": "cover_max_width", "THUMB_WIDTH": "thumb_width", "THUMB_QUALITY": "thumb_quality", "THUMB_DIFFERENT": "thumb_different", "COVER_LOGO": "cover_logo",
     "JELLYFIN_URL": "jellyfin_url", "JELLYFIN_USER": "jellyfin_user", "JELLYFIN_PASSWORD": "jellyfin_password",
 }
 
@@ -71,7 +71,7 @@ def load_config():
         if k in cfg:
             cfg[k] = _num(cfg[k])
     for k in ("fallback_to_tmdb", "backdrops_enabled", "backdrop_prefetch", "backdrop_on_demand",
-              "backdrop_best_of_both", "backdrop_prefer_textless", "backdrop_tvdb_movies", "backdrop_fanart", "thumbs_enabled", "thumb_different"):
+              "backdrop_best_of_both", "backdrop_prefer_textless", "backdrop_tvdb_movies", "backdrop_fanart", "thumbs_enabled", "thumb_different", "cover_logo"):
         if isinstance(cfg.get(k), str):
             cfg[k] = cfg[k].strip().lower() not in ("0", "false", "no", "off", "")
     # LISTS env: "key=username/slug" entries separated by newlines or commas
@@ -111,6 +111,7 @@ def load_config():
     cfg.setdefault("thumbs_enabled", True)           # small /thumb/... images (needs Pillow)
     cfg.setdefault("thumb_width", 780)               # thumbnail width in pixels
     cfg.setdefault("thumb_quality", 85)              # JPEG quality of thumbnails
+    cfg.setdefault("cover_logo", False)              # put the title's logo on the full-size cover (top-left)
     cfg.setdefault("thumb_different", True)          # thumbnail = a different picture than the backdrop
     cfg.setdefault("cache_seconds", 900)         # 0 = always revalidate (no-cache)
     cfg.setdefault("min_backdrop_width", 1280)
@@ -173,7 +174,7 @@ def settings_save():
         tmp.write_text(json.dumps(SETTINGS, indent=1))
         os.replace(tmp, SETTINGS_FILE)
 
-OPT_ENV = {k: CFG.get(k) for k in ("backdrop_max_width", "cover_max_width", "thumb_different")}   # defaults from env / config
+OPT_ENV = {k: CFG.get(k) for k in ("backdrop_max_width", "cover_max_width", "thumb_different", "cover_logo")}   # defaults from env / config
 WIDTH_CHOICES = (0, 3840, 2560, 1920, 1280)        # 0 = no limit
 OPT_CHOICES = {"backdrop_max_width": WIDTH_CHOICES, "cover_max_width": WIDTH_CHOICES}
 
@@ -197,8 +198,9 @@ def options_save(body):
             if v not in allowed:
                 raise ValueError(f"{k} must be one of {list(allowed)}")
             o[k] = v
-    if "thumb_different" in body:
-        o["thumb_different"] = bool(body["thumb_different"])
+    for k in ("thumb_different", "cover_logo"):
+        if k in body:
+            o[k] = bool(body[k])
     changed = {k: v for k, v in o.items() if CFG.get(k) != v}
     SETTINGS["options"] = o
     settings_save()
@@ -614,13 +616,17 @@ def due(key):
         return False
     return time.time() - st.get("picked_at", 0) >= PERIOD
 
+def _art_keep():
+    """Files in the art folder that a list is using right now (its cover, and a hand-picked thumbnail)."""
+    return {st.get(k) for st in STATE["lists"].values() for k in ("file", "thumb_custom") if st.get(k)}
+
 def art_trim():
     """Keep the cover-art cache under CACHE_MAX_MB by deleting the oldest files that
     are not any list's current cover. They are simply re-downloaded if needed again."""
     limit = CFG["cache_max_mb"] * 1048576
     if limit <= 0:
         return 0
-    keep = {st.get("file") for st in STATE["lists"].values() if st.get("file")}
+    keep = _art_keep()
     files = [f for f in ART.iterdir() if f.is_file() and f.suffix != ".tmp"]
     total = sum(f.stat().st_size for f in files)
     removed = 0
@@ -685,6 +691,7 @@ def rotate(key, force=False, blocking=True):
                           picked_at=now, used=sorted(used))
                 if force:
                     st.pop("pin", None)           # an explicit re-roll resumes normal rotation
+                _thumb_custom_clear(st)           # a different-picture thumbnail belongs to the old title
                 old = st.pop("custom", None)      # a hand-picked file is no longer needed
                 if old and old != p.name:
                     try:
@@ -693,6 +700,10 @@ def rotate(key, force=False, blocking=True):
                         pass
                 save_state()
                 art_trim()
+                try:
+                    cover_outputs(key)            # build cover + thumbnail now, from the same pick
+                except Exception as ex:
+                    log.warning("[%s] could not prepare the cover files yet: %s", key, ex)
                 log.info("[%s] new cover: %s", key, it["title"])
                 return True
         log.warning("[%s] no item with usable art found", key)
@@ -702,6 +713,144 @@ def rotate(key, force=False, blocking=True):
 
 def cover_url(key):
     return f"{CFG['base_url'].rstrip('/')}/cover/{key}.jpg"
+
+def cover_thumb_url(key):
+    return f"{CFG['base_url'].rstrip('/')}/cover-thumb/{key}.jpg"
+
+# --------------------------------------------------------------------------- cover files: full size + thumbnail
+# A list's cover is one pick. The full-size cover (optionally with the title's logo in the top-left corner) and
+# the thumbnail are both made from that pick, so they always change at the same moment. The thumbnail is just the
+# same picture, smaller, unless you chose a different image of the same title by hand.
+OUT = DATA / "coverout"
+LOGO_DIR = DATA / "logos"
+OUT.mkdir(parents=True, exist_ok=True)
+LOGO_DIR.mkdir(parents=True, exist_ok=True)
+OUT_LOCK = threading.Lock()
+_OUT_RETRY = {}            # build name -> time of a temporary logo failure (try again after a few minutes)
+
+def _thumb_custom_clear(st):
+    f = st.pop("thumb_custom", None)
+    st.pop("thumb_src", None)
+    if f:
+        try:
+            (ART / f).unlink()
+        except OSError:
+            pass
+
+def fetch_logo(it):
+    """Path of the title's logo (a PNG with transparency, from TMDB) or None if it has none.
+    Raises Transient when TMDB could not be reached."""
+    p = LOGO_DIR / (ikey(it).replace(":", "_") + ".png")
+    if p.exists():
+        return p
+    none = p.with_suffix(".none")
+    if none.exists() and time.time() - none.stat().st_mtime < NEG_RETRY_DAYS * 86400:
+        return None
+    tmdb = it.get("tmdb") or resolve_tmdb(it)
+    if not tmdb:
+        none.write_bytes(b"")
+        return None
+    try:
+        imgs = tmdb_get(f"/{'movie' if it['type'] == 'movie' else 'tv'}/{tmdb}/images", {"include_image_language": "en,null"})
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            none.write_bytes(b"")
+            return None
+        raise Transient(f"TMDB logos: {e}")
+    except Exception as e:
+        raise Transient(f"TMDB logos: {e}")
+    logos = [l for l in imgs.get("logos") or [] if str(l.get("file_path", "")).lower().endswith(".png")]
+    if not logos:
+        none.write_bytes(b"")
+        return None
+    logos.sort(key=lambda l: (l.get("iso_639_1") == "en", l.get("vote_average") or 0, l.get("width") or 0), reverse=True)
+    try:
+        data = http_get("https://image.tmdb.org/t/p/original" + logos[0]["file_path"])
+        im = Image.open(io.BytesIO(data)).convert("RGBA")
+    except Exception as e:
+        raise Transient(f"logo download failed: {e}")
+    if im.width > 1200:                                   # plenty for a corner logo, even on a 4K cover
+        im = im.resize((1200, max(1, round(im.height * 1200 / im.width))), Image.Resampling.LANCZOS)
+    tmp = p.with_suffix(".tmp")
+    im.save(tmp, "PNG")
+    os.replace(tmp, p)
+    return p
+
+def _with_logo(data, logo_path):
+    """The picture with the logo in the top-left corner (up to 26% of the width / 20% of the height), over a soft shadow."""
+    im = Image.open(io.BytesIO(data)).convert("RGBA")
+    lg = Image.open(logo_path).convert("RGBA")
+    W, H = im.size
+    scale = min(W * 0.26 / lg.width, H * 0.20 / lg.height, 1.6)
+    lg = lg.resize((max(1, round(lg.width * scale)), max(1, round(lg.height * scale))), Image.Resampling.LANCZOS)
+    m = round(W * 0.04)
+    pad = max(4, round(W * 0.012))
+    shadow = Image.new("L", (lg.width + 2 * pad, lg.height + 2 * pad), 0)
+    shadow.paste(lg.getchannel("A").point(lambda a: int(a * 0.6)), (pad, pad + max(1, pad // 3)))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(max(1, pad / 3)))
+    dark = Image.new("RGBA", shadow.size, (0, 0, 0, 255))
+    dark.putalpha(shadow)
+    im.alpha_composite(dark, (m - pad, m - pad))
+    im.alpha_composite(lg, (m, m))
+    out = io.BytesIO()
+    im.convert("RGB").save(out, "JPEG", quality=92, optimize=True, progressive=True)
+    return out.getvalue()
+
+def cover_outputs(key):
+    """-> (full-size path, thumbnail path, tag) for a list's current cover, building them if needed.
+    Raises nothing for a missing cover: returns None."""
+    st = STATE["lists"].get(key, {})
+    src = ART / st["file"] if st.get("file") else None
+    if not src or not src.exists():
+        return None
+    if not HAVE_PIL:
+        return src, src, "x"
+    tag = hashlib.sha1("|".join(str(x) for x in (st["file"], int(st.get("picked_at", 0)), bool(CFG.get("cover_logo")),
+                       CFG["thumb_width"], CFG["thumb_quality"], st.get("thumb_custom"))).encode()).hexdigest()[:10]
+    d = OUT / key
+    full, thumb, mark = d / f"{tag}_full.jpg", d / f"{tag}_thumb.jpg", d / f"{tag}.plain"
+    key_t = f"{key}/{tag}"
+
+    def ready():
+        return thumb.exists() and (full.exists() or mark.exists() or time.time() - _OUT_RETRY.get(key_t, 0) < 300)
+    if not ready():
+        with OUT_LOCK:
+            if not ready():
+                d.mkdir(parents=True, exist_ok=True)
+                data = src.read_bytes()
+                made_full = None
+                temporary = False
+                if CFG.get("cover_logo"):
+                    it = cover_item(key, st.get("item_key") or "")
+                    try:
+                        lp = fetch_logo(it) if it else None
+                        if lp:
+                            made_full = _with_logo(data, lp)
+                    except Transient as ex:
+                        temporary = True
+                        log.warning("[%s] logo not available right now: %s", key, ex)
+                    except Exception as ex:
+                        log.warning("[%s] logo could not be added: %s", key, ex)
+                cu = ART / st["thumb_custom"] if st.get("thumb_custom") else None
+                tdata = cu.read_bytes() if cu and cu.exists() else _shrink(data)[0]
+                tmp = thumb.with_suffix(".tmp")
+                tmp.write_bytes(tdata)
+                os.replace(tmp, thumb)
+                if made_full:
+                    tmp = full.with_suffix(".tmp")
+                    tmp.write_bytes(made_full)
+                    os.replace(tmp, full)
+                elif temporary:
+                    _OUT_RETRY[key_t] = time.time()
+                else:
+                    mark.write_bytes(b"")
+                for f in d.iterdir():                          # drop what belongs to earlier picks
+                    if not f.name.startswith(tag):
+                        try:
+                            f.unlink()
+                        except OSError:
+                            pass
+    return (full if full.exists() else src), (thumb if thumb.exists() else src), tag
 
 # --------------------------------------------------------------------------- backdrops (best quality)
 # The highest-resolution landscape backdrop for each title, served at /backdrop/... so a
@@ -1027,7 +1176,7 @@ def bd_fetch(it, force=False):
 
 # ---- thumbnails: small, and a different picture from the backdrop
 try:
-    from PIL import Image
+    from PIL import Image, ImageFilter
     HAVE_PIL = True
 except Exception:                                      # Pillow not installed: thumbnails are disabled
     HAVE_PIL = False
@@ -1648,6 +1797,7 @@ def cover_set(listkey, it, src_id, pin=False):
                 pass
         used = set(st.get("used", []))
         used.add(ikey(it))
+        _thumb_custom_clear(st)
         st.update(item_key=ikey(it), file=fname, custom=fname, title=it.get("title"), year=it.get("year"),
                   picked_at=time.time(), used=sorted(used))
         if pin:
@@ -1657,6 +1807,47 @@ def cover_set(listkey, it, src_id, pin=False):
         save_state()
         art_trim()
     log.info("[%s] cover set by hand: %s%s", listkey, it.get("title"), " (kept)" if pin else "")
+    try:
+        cover_outputs(listkey)
+    except Exception as ex:
+        log.warning("[%s] could not prepare the cover files yet: %s", listkey, ex)
+    return cover_row(listkey)
+
+def cover_thumb_set(listkey, it, src_id):
+    """Use a different image of the cover's own title as the thumbnail. Lasts until the cover changes."""
+    st = STATE["lists"].get(listkey, {})
+    if not HAVE_PIL:
+        raise ValueError("thumbnails need Pillow")
+    if st.get("item_key") != ikey(it):
+        raise ValueError("a different thumbnail can only be chosen for the title that is the current cover")
+    c = next((x for x in bd_cands(it)["cands"] if x["src_id"] == src_id), None)
+    if c is None:
+        c = next((x for x in bd_cands(it, refresh=True)["cands"] if x["src_id"] == src_id), None)
+    if c is None:
+        raise KeyError("that image is no longer offered by its source")
+    if not c["eligible"]:
+        raise ValueError("only 16:9 images can be used")
+    try:
+        data = http_get(_th_url(c))
+        jpg = _shrink(data)[0]
+    except Exception as ex:
+        raise Transient(f"download failed: {ex}")
+    fname = f"cthumb_{listkey}.jpg"
+    with LOCK:
+        (ART / fname).write_bytes(jpg)
+        st = STATE["lists"].setdefault(listkey, {})
+        st.update(thumb_custom=fname, thumb_src=src_id)
+        save_state()
+    cover_outputs(listkey)
+    log.info("[%s] thumbnail set by hand: a different image of %s", listkey, it.get("title"))
+    return cover_row(listkey)
+
+def cover_thumb_clear(listkey):
+    with LOCK:
+        st = STATE["lists"].setdefault(listkey, {})
+        _thumb_custom_clear(st)
+        save_state()
+    cover_outputs(listkey)
     return cover_row(listkey)
 
 def cover_unpin(listkey):
@@ -1672,8 +1863,9 @@ def cover_row(k):
     return {"key": k, "source": list_defs()[k]["source"], "count": len(load_items(k)),
             "title": st.get("title"), "year": st.get("year"), "item_key": st.get("item_key"),
             "pinned": bool(st.get("pin")), "picked_at": st.get("picked_at"),
+            "thumb_custom": bool(st.get("thumb_custom")), "thumbs": HAVE_PIL, "logo": bool(CFG.get("cover_logo")),
             "next": None if st.get("pin") or not st.get("picked_at") else st["picked_at"] + PERIOD,
-            "ver": hashlib.sha1(f'{st.get("file")}{st.get("picked_at")}'.encode()).hexdigest()[:8]}
+            "ver": hashlib.sha1(f'{st.get("file")}{st.get("picked_at")}{CFG.get("cover_logo")}{st.get("thumb_custom")}'.encode()).hexdigest()[:8]}
 
 def cover_items(k):
     out = []
@@ -1705,7 +1897,9 @@ def bd_kick():
         threading.Thread(target=lambda: bd_pass(), daemon=True).start()
 
 def art_purge():
-    keep = {st.get("file") for st in STATE["lists"].values() if st.get("file")}
+    keep = _art_keep()
+    shutil.rmtree(OUT, ignore_errors=True)               # finished covers/thumbnails are rebuilt on request
+    OUT.mkdir(parents=True, exist_ok=True)
     n = b = 0
     for f in ART.iterdir():
         if f.is_file() and f.name not in keep:
@@ -2038,7 +2232,7 @@ table.lt tr.miss td{opacity:.55}
 
 <header id="bar" style="display:none">
   <h1>Quality Backdrops</h1>
-  <div class="tabs"><button id="tabB" class="on">Backdrops</button><button id="tabC">Covers</button><button id="tabS">Settings</button><button id="tabM">Maintenance</button></div>
+  <div class="tabs"><button id="tabB" class="on">Titles</button><button id="tabC">Collections</button><button id="tabS">Settings</button><button id="tabM">Maintenance</button></div>
   <span id="bfilters" style="display:contents">
   <input id="q" type="search" placeholder="Search title" size="18">
   <select id="ftype"><option value="">Movies and shows</option><option value="movie">Movies</option><option value="show">Shows</option></select>
@@ -2176,13 +2370,16 @@ async function renderSettings() {
     </div>
     <div class="card wide form"><h3>Image quality</h3>
       <p>Choose how big the images may be. Changes apply to images downloaded from now on; use the buttons below to apply them to what is already stored.</p>
-      <label>Backdrops: largest width
+      <label>Titles: largest backdrop width
         <select id="o_bd">${wopts(st.options.backdrop_max_width)}</select></label>
-      <label>Covers: largest width
+      <label>Collections: largest cover width
         <select id="o_cv">${wopts(st.options.cover_max_width)}</select></label>
-      <label style="margin-bottom:4px">Thumbnails</label>
+      <label style="margin-bottom:4px">Title thumbnails</label>
       <label class="chk" style="display:block"><input type="radio" name="o_th" value="1" ${st.options.thumb_different ? "checked" : ""}> A different picture from the backdrop, so the two look distinct</label>
       <label class="chk" style="display:block"><input type="radio" name="o_th" value="0" ${st.options.thumb_different ? "" : "checked"}> The same picture as the backdrop, just smaller</label>
+      <label style="margin:12px 0 4px">Collection covers</label>
+      <label class="chk" style="display:block"><input type="checkbox" id="o_logo" ${st.options.cover_logo ? "checked" : ""}> Put the title's logo in the top-left corner of the full-size cover</label>
+      <p style="margin:4px 0 0">Every collection cover also has a thumbnail, made from the same pick so the two always change together. It is the same picture, smaller. To use a different image of that title as the thumbnail, open the list on the Collections tab and choose one. The logo comes from TMDB; titles without one just get the plain picture. Thumbnails never get a logo.</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px"><button id="o_recheck" ${S.bdOn ? "" : "disabled"}>Apply to stored backdrops (re-check)</button>
         <button id="o_rebuild" ${S.bdOn && st.thumbs_ok ? "" : "disabled"}>Apply to thumbnails (rebuild)</button></div>
       <p style="margin:8px 0 0">Hand-picked backdrops and thumbnails are never changed. A backdrop limit uses the best image at or under that width; if every image is wider, the narrowest one is used.</p>
@@ -2196,8 +2393,8 @@ async function renderSettings() {
     </div>
     <div class="card wide"><h3>URL patterns</h3>
       <p>Use these in other apps. <code>{type}</code> is <code>movie</code> or <code>series</code>. ${b === location.origin ? "Set <code>BASE_URL</code> so these use your public address." : ""}</p>
-      ${[["Backdrop", `${b}/backdrop/{tmdb_id}?type={type}`], ["Thumbnail", `${b}/thumb/{tmdb_id}?type={type}`], ["Cover", `${b}/cover/<key>.jpg`]].map(r => `<div class="pat"><b>${r[0]}</b><code>${esc(r[1])}</code><button class="copybtn" data-copy="${esc(r[1])}">Copy</button></div>`).join("")}
-      <p style="margin-top:8px">For one title, open it on the Backdrops tab: its window has the exact backdrop and thumbnail URLs to copy.</p>
+      ${[["Backdrop", `${b}/backdrop/{tmdb_id}?type={type}`], ["Thumbnail", `${b}/thumb/{tmdb_id}?type={type}`], ["Cover", `${b}/cover/<key>.jpg`], ["Cover thumbnail", `${b}/cover-thumb/<key>.jpg`]].map(r => `<div class="pat"><b>${r[0]}</b><code>${esc(r[1])}</code><button class="copybtn" data-copy="${esc(r[1])}">Copy</button></div>`).join("")}
+      <p style="margin-top:8px">For one title, open it on the Titles tab: its window has the exact backdrop and thumbnail URLs to copy.</p>
     </div>`;
   document.querySelectorAll("#swrap [data-copy]").forEach(x => x.onclick = () => copyText(x.dataset.copy));
   $("#s_connect").onclick = async () => {
@@ -2211,12 +2408,13 @@ async function renderSettings() {
   const saveOpts = async () => {
     try {
       const r = await api("/api/options", {backdrop_max_width: +$("#o_bd").value, cover_max_width: +$("#o_cv").value,
-        thumb_different: document.querySelector("input[name=o_th]:checked").value === "1"});
+        thumb_different: document.querySelector("input[name=o_th]:checked").value === "1", cover_logo: $("#o_logo").checked});
       toast(r.changed.length ? "Saved. Applies to new downloads; use the buttons to update stored images." : "Saved.");
     } catch (e) { toast(e.message, true); }
   };
   $("#o_bd").onchange = $("#o_cv").onchange = saveOpts;
   document.querySelectorAll("input[name=o_th]").forEach(x => x.onchange = saveOpts);
+  $("#o_logo").onchange = saveOpts;
   $("#o_recheck").onclick = async () => { try { toast((await api("/api/maint", {action: "recheck_backdrops"})).message); } catch (e) { toast(e.message, true); } };
   $("#o_rebuild").onclick = async () => { try { toast((await api("/api/maint", {action: "rebuild_thumbs"})).message); } catch (e) { toast(e.message, true); } };
   $("#s_load").onclick = loadJf;
@@ -2267,7 +2465,7 @@ async function renderMaint() {
   const orph = st.orphans[$("#m_keeppicks") && !$("#m_keeppicks").checked ? "all" : "keep_picks"];
   $("#mwrap").innerHTML = `
     <div class="cards">
-      <div class="card"><h3>Cover cache</h3><div class="big">${a.mb} MB</div><div class="sub">${a.files} files, ${a.current_covers} in use${lim(a.limit_mb)}</div></div>
+      <div class="card"><h3>Collection cover cache</h3><div class="big">${a.mb} MB</div><div class="sub">${a.files} files, ${a.current_covers} in use${lim(a.limit_mb)}</div></div>
       <div class="card"><h3>Backdrops</h3><div class="big">${bd.with_backdrop} / ${bd.titles_in_lists}</div><div class="sub">${bd.disk_mb} MB${lim(bd.limit_mb)}${bd.over_limit ? " &middot; <span class='err'>limit reached</span>" : ""}<br>${bd.pending} waiting, ${bd.no_art_found} with no art found</div></div>
       <div class="card"><h3>Thumbnails</h3><div class="big">${th.enabled ? th.count : "off"}</div><div class="sub">${th.enabled ? th.mb + " MB &middot; " + th.same_as_backdrop + " reuse the backdrop (no other picture exists)" : (th.pillow ? "disabled (THUMBS_ENABLED)" : "Pillow is not installed")}</div></div>
     </div>
@@ -2364,7 +2562,7 @@ function renderLists() {
       <div class="img"><img loading="lazy" src="/cover/${esc(l.key)}.jpg?v=${esc(l.ver)}" alt="" onerror="this.style.display='none'"></div>
       <div class="meta"><div class="t">${esc(l.key)}</div>
         <div class="s">${l.title ? esc(l.title) + (l.year ? " (" + esc(l.year) + ")" : "") : "(pending)"} &middot; ${l.count} items</div>
-        <div class="badges">${l.pinned ? '<span class="b pin">kept</span>' : l.next ? `<span class="b">next ${inH(l.next)}</span>` : ""}<button class="copybtn" data-copy="${esc(S.base)}/cover/${esc(l.key)}.jpg">Copy URL</button></div></div></div>`).join("");
+        <div class="badges">${l.pinned ? '<span class="b pin">kept</span>' : l.next ? `<span class="b">next ${inH(l.next)}</span>` : ""}<button class="copybtn" data-copy="${esc(S.base)}/cover/${esc(l.key)}.jpg">Copy URL</button>${l.thumbs ? `<button class="copybtn" data-copy="${esc(S.base)}/cover-thumb/${esc(l.key)}.jpg">Copy thumb URL</button>` : ""}</div></div></div>`).join("");
 }
 $("#lgrid").onclick = e => {
   const cp = e.target.closest("[data-copy]"); if (cp) { copyText(cp.dataset.copy); return; }
@@ -2386,11 +2584,12 @@ function renderList() {
   const items = L.items.filter(i => !q || (i.title || "").toLowerCase().includes(q));
   $("#modal").innerHTML = `
     <div class="top"><div><h2>${esc(L.key)}</h2>
-      <div style="color:var(--dim)">Current cover: ${esc(r.title || "none yet")} &middot; picked ${ago(r.picked_at)} &middot; ${r.pinned ? "kept (rotation paused)" : r.next ? "rotates " + inH(r.next) : ""}</div></div>
+      <div style="color:var(--dim)">Current cover: ${esc(r.title || "none yet")} &middot; picked ${ago(r.picked_at)} &middot; ${r.pinned ? "kept (rotation paused)" : r.next ? "rotates " + inH(r.next) : ""} &middot; thumbnail: ${r.thumb_custom ? "a different image (until the cover changes)" : "same picture, smaller"}</div></div>
       <span style="flex:1"></span>
       <input id="iq" type="search" placeholder="Search this list" value="${esc(L.q || "")}">
       <button id="rnd">Pick random now</button>
       ${r.pinned ? '<button id="resume">Resume rotation</button>' : ""}
+      ${r.thumb_custom ? '<button id="uncth">Thumbnail: same as cover</button>' : ""}
       <button id="close">Close</button></div>
     <p style="color:var(--dim);margin:0 0 10px">Click a title to compare its images and choose one as this list's cover.</p>
     <div class="items">${items.map(i => `
@@ -2404,6 +2603,10 @@ function renderList() {
     $("#rnd").disabled = true; $("#rnd").textContent = "Picking...";
     try { await api("/api/cover_rotate", {list: L.key}); await refreshLists(); toast("New random cover picked"); openList(L.key); }
     catch (e) { toast(e.message, true); $("#rnd").disabled = false; $("#rnd").textContent = "Pick random now"; }
+  };
+  if ($("#uncth")) $("#uncth").onclick = async () => {
+    try { await api("/api/cover_thumb_clear", {list: L.key}); await refreshLists(); toast("Thumbnail is the same picture again"); openList(L.key); }
+    catch (e) { toast(e.message, true); }
   };
   if ($("#resume")) $("#resume").onclick = async () => {
     try { await api("/api/cover_unpin", {list: L.key}); await refreshLists(); toast("Rotation resumed"); openList(L.key); }
@@ -2463,17 +2666,18 @@ async function openCompare(key, refresh, listKey) {
 }
 
 function card(c, d) {
-  const cm = !!S.mode, cur = !cm && c.src_id === d.current, auto = c.src_id === d.auto, tcur = !cm && d.thumbs && c.src_id === d.thumb_current;
+  const cm = !!S.mode, cur = !cm && c.src_id === d.current, auto = c.src_id === d.auto, tcur = (cm ? d.cover_thumbs : d.thumbs) && c.src_id === d.thumb_current;
   const dims = c.width ? `${c.assumed ? "~" : ""}${c.width}x${c.height}` : "unknown size";
   return `<div class="c ${cur ? "current" : ""} ${tcur ? "thcur" : ""} ${c.eligible ? "" : "dim"}">
     <div class="ph"><img loading="lazy" src="${esc(c.thumb || c.url)}" data-full="${esc(c.url)}" onerror="this.onerror=null;this.src=this.dataset.full" alt=""></div>
     <div class="body"><div class="row">
-      ${cur ? '<span class="b cur">backdrop in use</span>' : ""}${tcur ? '<span class="b th">thumbnail in use (source image, saved smaller)</span>' : ""}${auto ? '<span class="b auto">auto pick</span>' : ""}
+      ${cur ? '<span class="b cur">backdrop in use</span>' : ""}${tcur ? `<span class="b th">${cm ? "thumbnail for this cover" : "thumbnail in use (source image, saved smaller)"}</span>` : ""}${auto ? '<span class="b auto">auto pick</span>' : ""}
       <span class="b">${esc(srcLabel[c.source] || c.source)}</span><span class="b k${tier(c.width) === "4k" ? "4" : tier(c.width) === "1440" ? "14" : tier(c.width) === "1080" ? "10" : "low"}">${esc(dims)}</span>
       <span class="b">${c.textless ? "textless" : "lang: " + esc(c.lang)}</span>${c.bytes ? `<span class="b">${mb(c.bytes)}</span>` : ""}
     </div><div class="actions">
       <button class="primary" data-pick="${esc(c.src_id)}" ${cur || !c.eligible ? "disabled" : ""}>${cur ? "In use" : c.eligible ? (cm ? "Use as cover" : "Use as backdrop") : "Not 16:9"}</button>
       ${!cm && d.thumbs ? `<button class="th2" data-th="${esc(c.src_id)}" ${tcur || !c.eligible ? "disabled" : ""}>${tcur ? "Thumbnail" : "Use as thumbnail"}</button>` : ""}
+      ${cm && d.cover_thumbs ? `<button class="th2" data-cth="${esc(c.src_id)}" ${tcur || !c.eligible ? "disabled" : ""}>${tcur ? "Thumbnail" : "Use as thumbnail"}</button>` : ""}
       <a href="${esc(c.url)}" target="_blank" rel="noopener">full size</a></div></div></div>`;
 }
 
@@ -2525,6 +2729,11 @@ function renderCompare() {
   document.querySelectorAll("[data-th]").forEach(b => b.onclick = async () => {
     b.disabled = true; b.textContent = "Working...";
     try { const row = await api("/api/thumb", {key: d.key, src_id: b.dataset.th}); updateRow(row); toast("Thumbnail set"); openCompare(d.key); }
+    catch (e) { toast(e.message, true); b.disabled = false; b.textContent = "Use as thumbnail"; }
+  });
+  document.querySelectorAll("[data-cth]").forEach(b => b.onclick = async () => {
+    b.disabled = true; b.textContent = "Working...";
+    try { await api("/api/cover_thumb", {list: S.mode, key: d.key, src_id: b.dataset.cth}); await refreshLists(); toast("Thumbnail set"); openList(S.mode); }
     catch (e) { toast(e.message, true); b.disabled = false; b.textContent = "Use as thumbnail"; }
   });
   document.querySelectorAll("[data-pick]").forEach(b => b.onclick = async () => {
@@ -2814,7 +3023,7 @@ class BigQueueServer(ThreadingHTTPServer):
     request_queue_size = 256          # the default of 5 drops connections when a page asks for dozens of images at once
     daemon_threads = True
 
-PUBLIC_IMG_PREFIXES = ("/cover/", "/backdrop/", "/thumb/")
+PUBLIC_IMG_PREFIXES = ("/cover/", "/cover-thumb/", "/backdrop/", "/thumb/")
 
 class H(BaseHTTPRequestHandler):
     server_version = "quality-backdrops"
@@ -2913,8 +3122,21 @@ class H(BaseHTTPRequestHandler):
                     v["current"] = None
                     v["pinned"] = False
                     v["cover_current"] = STATE["lists"].get(lk, {}).get("item_key") == q.get("key")
+                    v["thumbs"] = False
+                    v["cover_thumbs"] = bool(v["cover_current"] and HAVE_PIL)
+                    v["thumb_current"] = STATE["lists"].get(lk, {}).get("thumb_src") if v["cover_current"] else None
                     return self._json(200, v)
                 return self._json(200, bd_candidates_view(it, refresh="refresh" in q))
+            if method == "POST" and name in ("cover_thumb", "cover_thumb_clear"):
+                lk = str(body.get("list", ""))
+                if lk not in list_defs():
+                    return self._json(404, {"error": "unknown list"})
+                if name == "cover_thumb_clear":
+                    return self._json(200, cover_thumb_clear(lk))
+                it = cover_item(lk, str(body.get("key", "")))
+                if not it:
+                    return self._json(404, {"error": "that title is not in this list"})
+                return self._json(200, cover_thumb_set(lk, it, str(body.get("src_id", ""))))
             if method == "POST" and name in ("cover", "cover_rotate", "cover_unpin"):
                 lk = str(body.get("list", ""))
                 if lk not in list_defs():
@@ -3039,7 +3261,8 @@ class H(BaseHTTPRequestHandler):
                 BD_WAKE.set()
                 return self._send(200, b"queued", head=head)
 
-        if parts[:1] == ["cover"] and len(parts) == 2:
+        if parts[:1] in (["cover"], ["cover-thumb"]) and len(parts) == 2:
+            thumb = parts[0] == "cover-thumb"
             key = parts[1].rsplit(".", 1)[0]
             if key not in list_defs():
                 return self._send(404, b"unknown list", head=head)
@@ -3047,10 +3270,18 @@ class H(BaseHTTPRequestHandler):
             if due(key):
                 rotate(key, blocking=not STATE["lists"].get(key, {}).get("file"))
             st = STATE["lists"].get(key, {})
-            f = ART / st["file"] if st.get("file") else None
-            if not f or not f.exists():
+            try:
+                out = cover_outputs(key)
+            except Exception as ex:
+                log.warning("[%s] cover files: %s", key, ex)
+                out = None
+            if not out:
+                f = ART / st["file"] if st.get("file") else None
+                out = (f, f, "x") if f and f.exists() else None
+            if not out:
                 return self._send(503, b"no cover available yet", head=head)
-            etag = f'"{st["file"]}-{int(st["picked_at"])}"'
+            f = out[1] if thumb else out[0]
+            etag = f'"{f.name}-{int(st.get("picked_at", 0))}-{"t" if thumb else "f"}"'
             secs = CFG["cache_seconds"]
             cc = f"public, max-age={secs}" if secs > 0 else "no-cache"
             if self.headers.get("If-None-Match") == etag:
@@ -3072,7 +3303,7 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, b"ok", head=head)
 
         if parts[:1] == ["status"]:
-            out = {k: {"url": cover_url(k), "title": STATE["lists"].get(k, {}).get("title"),
+            out = {k: {"url": cover_url(k), "thumb_url": cover_thumb_url(k), "title": STATE["lists"].get(k, {}).get("title"),
                        "next_rotation": (STATE["lists"].get(k, {}).get("picked_at", 0) + PERIOD)}
                    for k in list_defs()}
             return self._send(200, json.dumps(out, indent=1).encode(), "application/json", head=head)
@@ -3119,7 +3350,7 @@ def main():
     elif cmd == "probe":
         probe_feeds()
     elif cmd == "urls":
-        for k in list_defs(): print(f"{k:30} {cover_url(k)}")
+        for k in list_defs(): print(f"{k:30} {cover_url(k)}  {cover_thumb_url(k)}")
     else:
         print(__doc__)
 

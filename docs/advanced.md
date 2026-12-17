@@ -91,7 +91,8 @@ Environment variables override the file.
 | `THUMBS_ENABLED` | true | Make small thumbnails served at `/thumb/...` (see [Best-quality backdrops](#best-quality-backdrops)) |
 | `THUMB_WIDTH` | 780 | Thumbnail width in pixels |
 | `THUMB_QUALITY` | 85 | Thumbnail JPEG quality |
-| `THUMB_DIFFERENT` | true | Thumbnail is a different picture from the backdrop. `false` just shrinks the backdrop. Also in the Settings tab |
+| `THUMB_DIFFERENT` | true | Backdrop thumbnail is a different picture from the backdrop. `false` just shrinks the backdrop. Also in the Settings tab. (Cover thumbnails are always the same picture; see [Covers](#covers-thumbnails-and-logos)) |
+| `COVER_LOGO` | false | Put the title's logo in the top-left corner of the full-size cover. Also in the Settings tab |
 | `BACKDROP_FANART` | true | Use fanart.tv when `FANART_API_KEY` is set |
 | `BACKDROP_TVDB_MOVIES` | true | Movies: also compare TVDB artwork (found through the IMDb id) |
 | `BACKDROP_PREFER_TEXTLESS` | true | Textless art always beats art with a title on it |
@@ -104,7 +105,8 @@ State and downloaded art live in the `/data` volume.
 
 | URL | Purpose |
 |---|---|
-| `/cover/<key>.jpg` | The rotating cover |
+| `/cover/<key>.jpg` | The rotating cover, full size |
+| `/cover-thumb/<key>.jpg` | Thumbnail of the same cover (same pick, same moment) |
 | `/` | Redirects to `/browse` |
 | `/status` | JSON: current title and next rotation per list |
 | `/health` | Liveness check |
@@ -224,9 +226,28 @@ Point your proxy (Traefik, Caddy, nginx) at port 8099 and set `BASE_URL` to the 
 address. Covers and backdrops are safe to expose. `/rotate` and `/backdrops/run` stay off unless
 `ADMIN_TOKEN` is set.
 
+### Covers: thumbnails and logos
+
+Each list's cover is one pick. Both the full-size cover and its thumbnail are made from that pick at the
+moment it is chosen, so they always change together. Lists rotate independently of each other (each on its
+own 48-hour clock), but never a list's cover and thumbnail apart.
+
+- **Thumbnail:** by default the same picture as the cover, resized to `THUMB_WIDTH` (780px) at `THUMB_QUALITY`.
+  To use a different image of that title instead, open the list on the Collections tab, click the title that is the
+  current cover and press **Use as thumbnail** on another image. It lasts until the cover changes to another
+  title (or you press **Thumbnail: same as cover**), so the two never show different titles.
+  There is no global "different thumbnail" setting for covers, on purpose.
+- **Logo (`COVER_LOGO`):** the full-size cover gets the title's logo in the top-left corner, over a soft
+  shadow so it stays readable on bright pictures. The logo is taken from TMDB (English first, then textless,
+  PNG only) and kept in `/data/logos/`. The logo is at most 26% of the width and 20% of the height. Titles with
+  no logo get the plain picture, and the next look for one happens after 3 days. Thumbnails never get a logo.
+  If TMDB can't be reached when the cover is first built, the plain picture is served and the logo is tried
+  again within a few minutes. Switching the setting rebuilds covers the next time they are requested.
+- The finished files live in `/data/coverout/`; they are rebuilt on demand if deleted.
+
 ### Using the images from other web apps
 
-`/cover/...`, `/backdrop/...` and `/thumb/...` send CORS headers (`Access-Control-Allow-Origin: *`), so a web
+`/cover/...`, `/cover-thumb/...`, `/backdrop/...` and `/thumb/...` send CORS headers (`Access-Control-Allow-Origin: *`), so a web
 app on another address, such as AIOStreams' web client, can load them with `fetch` or a `crossorigin` image
 without a browser error. Nothing under `/api` or `/browse` does, so the management page can't be read from
 another site. If a reverse proxy adds its own CORS headers, make sure it doesn't duplicate them.

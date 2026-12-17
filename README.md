@@ -83,7 +83,8 @@ you won't need most of these.
 | `BACKDROP_MAX_WIDTH` | 0 | Largest backdrop width: 3840, 2560, 1920, 1280, or `0` for no limit (also in Settings) |
 | `COVER_MAX_WIDTH` | 1280 | Largest cover width, same choices; `0` = original (also in Settings) |
 | `THUMBS_ENABLED` | true | Make small thumbnails at `/thumb/...` |
-| `THUMB_DIFFERENT` | true | Thumbnail is a different picture from the backdrop; `false` = same, smaller (also in Settings) |
+| `THUMB_DIFFERENT` | true | Backdrop thumbnail is a different picture from the backdrop; `false` = same, smaller (also in Settings) |
+| `COVER_LOGO` | false | Put the title's logo in the top-left corner of the full-size cover (also in Settings) |
 | `THUMB_WIDTH` / `THUMB_QUALITY` | 780 / 85 | Thumbnail size and JPEG quality |
 | `CACHE_SECONDS` | 900 | How long apps may cache a cover. `0` = always check for a new one |
 | `BACKDROP_CACHE_SECONDS` | 86400 | How long apps may cache a backdrop |
@@ -109,22 +110,23 @@ you won't need most of these.
 3. **Choose your lists.** Press **Load lists**, tick the lists you want, and **Save lists**. Each gets a **key**:
    its permanent cover address is `/cover/<key>.jpg`. You can also tick a **collection**: its cover is a random
    title from the lists you ticked inside it. Next Up and Upcoming are offered too.
-4. **Choose image quality.** Under **Image quality**, pick the largest backdrop and cover width, and whether
-   thumbnails are a different picture from the backdrop or the same one, smaller.
+4. **Choose image quality.** Under **Image quality**, pick the largest backdrop and cover width, whether backdrop
+   thumbnails are a different picture or the same one smaller, and whether covers get the title's logo.
 5. **Use the addresses in AIOMetadata.** The Settings tab shows copyable patterns:
    - Backdrops, as AIOMetadata's artwork override: `/backdrop/{tmdb_id}?type={type}`
    - Thumbnails: `/thumb/{tmdb_id}?type={type}`
    - Covers, as each collection's **Cover image URL**: `/cover/<key>.jpg`
+   - Cover thumbnails: `/cover-thumb/<key>.jpg` (the same pick as the cover, smaller, so the two always change together)
 6. **Watch it work.** **Maintenance** shows progress while backdrops are fetched. The first run over a large
    library takes a while.
 
 ## Using the page
 
-- **Backdrops tab:** every title in your lists with its backdrop and thumbnail. Filter by title, type, resolution,
+- **Titles tab:** every title in your lists with its backdrop and thumbnail. Filter by title, type, resolution,
   source or list. Click a title to compare every image from TMDB, TVDB and fanart.tv; sort them by resolution,
   size, source or in use; press **Use as backdrop** or **Use as thumbnail** to choose one (it's then pinned and
   never replaced automatically); or **Copy URL** for that title's exact address.
-- **Covers tab:** every list and collection with its current cover and next change. Open one to choose a
+- **Collections tab:** every list and collection with its current cover and next change. Open one to choose a
   specific cover, **Keep this cover**, **Resume rotation**, or **Pick random now**.
 - **Maintenance tab:** progress while the app works, plus these actions (all in the browser, no commands needed):
 
