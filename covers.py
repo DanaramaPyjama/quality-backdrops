@@ -1574,7 +1574,21 @@ class _JFState:
 JF = _JFState()
 JF_LOCK = threading.RLock()
 JF_FOLDERS = {"BoxSet", "Folder", "CollectionFolder", "UserView", "Playlist"}
-JF_FEEDS = {"@nextup": ("/Shows/NextUp", "Next Up"), "@upcoming": ("/Shows/Upcoming", "Upcoming")}
+JF_FEEDS = {"@resume": ("/UserItems/Resume", "Continue Watching"),
+            "@nextup": ("/Shows/NextUp", "Next Up"), "@upcoming": ("/Shows/Upcoming", "Upcoming")}
+
+def jf_feed_raw(path, limit=100):
+    """The raw items of one of the built-in rows. Continue Watching is Jellyfin's Resume list: newer servers answer
+    on /UserItems/Resume, older ones on /Users/<id>/Items/Resume, so the second is tried if the first is refused."""
+    uid = jf_uid()
+    params = {"userId": uid, "Limit": limit, "Fields": JF_FIELDS}
+    if path == "@resume":
+        params["MediaTypes"] = "Video"
+        try:
+            return jf_get("/UserItems/Resume", params).get("Items", [])
+        except Transient:
+            return jf_get(f"/Users/{uid}/Items/Resume", params).get("Items", [])
+    return jf_get(JF_FEEDS[path][0], params).get("Items", [])
 JF_FIELDS = "ProviderIds,ProductionYear"
 JF_NAMES_FILE = DATA / "jf_names.json"
 
@@ -1667,7 +1681,15 @@ def jf_views():
 
 def jf_discover():
     """Every list reachable from the libraries you can see, plus Next Up and Upcoming."""
-    out = [{"path": p, "name": n, "rel": p, "depth": 0, "feed": True} for p, (_, n) in JF_FEEDS.items()]
+    out = []
+    for p, (_, n) in JF_FEEDS.items():
+        if p == "@resume":                                 # not every Jellyfin-compatible server has Continue Watching
+            try:
+                jf_feed_raw(p, 1)
+            except Exception as ex:                         # optional row: never let it break the discovery
+                log.info("this server has no Continue Watching list (%s); not offering it", ex)
+                continue
+        out.append({"path": p, "name": n, "rel": p, "depth": 0, "feed": True})
 
     def walk(node, prefix, rel, depth):
         for k in jf_children(node["Id"], limit=300):
@@ -1766,7 +1788,7 @@ def _jf_raw_tree(node_id, path="", depth=0, enabled=None):
 def jf_items(path):
     """Items of a Jellyfin list as the rotator's normalised items. Episodes (Next Up / Upcoming) become their show."""
     if path in JF_FEEDS:
-        raw = jf_get(JF_FEEDS[path][0], {"userId": jf_uid(), "Limit": 100, "Fields": JF_FIELDS}).get("Items", [])
+        raw = jf_feed_raw(path)
     else:
         raw = _jf_raw_tree(jf_node(path)["Id"], path.strip("/"))
     sids = sorted({i["SeriesId"] for i in raw if i.get("Type") == "Episode" and i.get("SeriesId")})
@@ -2665,7 +2687,8 @@ async function load() {
     if (S.bdOn) {
       const d = await api("/api/titles");
       S.all = d.titles;
-      const lists = [...new Set(S.all.flatMap(t => t.lists))].sort();
+      const feedRank = k => { const m = /:@(resume|nextup|upcoming)$/.exec((S.lists.find(l => l.key === k) || {}).source || ""); return m ? ["resume", "nextup", "upcoming"].indexOf(m[1]) : 9; };
+      const lists = [...new Set(S.all.flatMap(t => t.lists))].sort((a, b) => feedRank(a) - feedRank(b) || a.localeCompare(b));
       $("#flist").innerHTML = '<option value="">All lists</option>' + lists.map(l => `<option>${esc(l)}</option>`).join("");
     } else { S.all = []; S.tab = "c"; }
     setTab(S.lists.length ? S.tab : "s");

@@ -8,6 +8,8 @@
 <summary><strong>Changelog</strong></summary>
 
 **17 December 2026**
+- **Continue Watching:** a third built-in row next to Next Up and Upcoming. The three are listed first in the Titles tab's
+  list filter. (Continue Watching only appears if your server provides it.)
 - **Docs:** added how to clear AIOMetadata's cached image addresses after changing its URL patterns (in the advanced reference).
 - **Bigger thumbnail logos, top-right:** on thumbnails the logo is larger and sits in the top-right corner, and the empty
   space around logos is now trimmed so small-looking logos (for example Sword Art Online) show at a proper size.
@@ -91,7 +93,8 @@ shown again.
 
 **Lists.** Press **Load lists** to read your collections and lists from AIOMetadata.
 - Tick the lists you want. Tick a collection too and its cover is picked from the lists you ticked inside it.
-  Next Up and Upcoming are offered as well.
+  Three built-in rows are offered as well, at the top of the table: **Continue Watching**, **Next Up** and
+  **Upcoming** (the home-screen rows). In the Titles tab's list filter they are listed first, in that order.
 - Each list has a **key**, which is the permanent part of its address. It's suggested for you; change it only if
   you want to keep an address you already use. **Reset key** (or **Reset keys to suggested**) puts keys back to
   the suggested ones.

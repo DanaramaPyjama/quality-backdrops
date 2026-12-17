@@ -144,7 +144,14 @@ with `#` are ignored.
 
 The key becomes the cover URL: `http://<host>:8099/collection-hero/<key>.jpg`
 
-### Next Up and Upcoming
+### Continue Watching, Next Up and Upcoming
+
+With an AIOMetadata (Jellyfin) connection, three built-in rows are offered at the top of the Lists table in
+Settings: **Continue Watching** (Jellyfin's Resume list, `/UserItems/Resume`, or `/Users/<id>/Items/Resume` on
+older servers), **Next Up** (`/Shows/NextUp`) and **Upcoming** (`/Shows/Upcoming`). Continue Watching is only
+offered when the server answers on one of those two addresses. Episodes become their show, so each row is a list of
+shows and movies. Their suggested keys are `resume`, `nextup` and `upcoming`. In the Titles tab's list filter these
+three are always listed first, in that order.
 
 A `LISTS` entry can also point at your MDBList account feeds. These use your API key, so they
 contain *your* shows:
