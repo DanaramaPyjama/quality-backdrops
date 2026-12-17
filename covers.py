@@ -825,22 +825,31 @@ def fetch_logo(it):
     os.replace(tmp, p)
     return p
 
-def _with_logo(data, logo_path, quality=92):
-    """The picture with the logo in the top-left corner (up to 26% of the width / 20% of the height), over a soft shadow."""
+LOGO_V = 2                                           # bump when logo size/position rules change: rebuilds thumbnails that have one
+
+def _with_logo(data, logo_path, quality=92, thumb=False):
+    """The picture with the title's logo over a soft shadow. Full-size covers: top-left corner, up to 26% of the
+    width / 20% of the height. Thumbnails: top-right corner (a badge often sits top-left), up to 38% / 30%.
+    Transparent padding around the logo is trimmed first, so the size limits apply to the visible logo."""
     im = Image.open(io.BytesIO(data)).convert("RGBA")
     lg = Image.open(logo_path).convert("RGBA")
+    box = lg.getchannel("A").point(lambda a: 255 if a > 16 else 0).getbbox()
+    if box:
+        lg = lg.crop(box)
     W, H = im.size
-    scale = min(W * 0.26 / lg.width, H * 0.20 / lg.height, 1.6)
+    fw, fh = (0.38, 0.30) if thumb else (0.26, 0.20)
+    scale = min(W * fw / lg.width, H * fh / lg.height, 4.0 if thumb else 1.6)
     lg = lg.resize((max(1, round(lg.width * scale)), max(1, round(lg.height * scale))), Image.Resampling.LANCZOS)
     m = round(W * 0.04)
     pad = max(4, round(W * 0.012))
+    x = W - m - lg.width if thumb else m
     shadow = Image.new("L", (lg.width + 2 * pad, lg.height + 2 * pad), 0)
     shadow.paste(lg.getchannel("A").point(lambda a: int(a * 0.6)), (pad, pad + max(1, pad // 3)))
     shadow = shadow.filter(ImageFilter.GaussianBlur(max(1, pad / 3)))
     dark = Image.new("RGBA", shadow.size, (0, 0, 0, 255))
     dark.putalpha(shadow)
-    im.alpha_composite(dark, (m - pad, m - pad))
-    im.alpha_composite(lg, (m, m))
+    im.alpha_composite(dark, (x - pad, m - pad))
+    im.alpha_composite(lg, (x, m))
     out = io.BytesIO()
     im.convert("RGB").save(out, "JPEG", quality=int(quality), optimize=True, progressive=True)
     return out.getvalue()
@@ -854,8 +863,8 @@ def cover_outputs(key):
         return None
     if not HAVE_PIL:
         return src, src, "x"
-    tag = hashlib.sha1("|".join(str(x) for x in (st["file"], int(st.get("picked_at", 0)), bool(CFG.get("cover_logo")),
-                       CFG["thumb_width"], CFG["thumb_quality"], st.get("thumb_custom"), bool(CFG.get("thumb_logo")))).encode()).hexdigest()[:10]
+    tag = hashlib.sha1("|".join(str(x) for x in (st["file"], int(st.get("picked_at", 0)), bool(CFG.get("cover_logo")) and LOGO_V,
+                       CFG["thumb_width"], CFG["thumb_quality"], st.get("thumb_custom"), bool(CFG.get("thumb_logo")) and LOGO_V)).encode()).hexdigest()[:10]
     d = OUT / key
     full, thumb, mark = d / f"{tag}_full.jpg", d / f"{tag}_thumb.jpg", d / f"{tag}.plain"
     key_t = f"{key}/{tag}"
@@ -888,7 +897,7 @@ def cover_outputs(key):
                 tdata = cu.read_bytes() if cu and cu.exists() else _shrink(data)[0]
                 try:
                     if lp and CFG.get("thumb_logo"):
-                        tdata = _with_logo(tdata, lp, CFG["thumb_quality"])
+                        tdata = _with_logo(tdata, lp, CFG["thumb_quality"], thumb=True)
                 except Exception as ex:
                     log.warning("[%s] logo could not be added to the thumbnail: %s", key, ex)
                 tmp = thumb.with_suffix(".tmp")
@@ -1321,7 +1330,8 @@ def th_needed(e):
     if th and (BD_DIR / th["file"]).exists():
         if th.get("pin") or th.get("bd_src") == e.get("src_id"):
             # up to date unless the logo setting changed since it was built (or the logo could not be fetched then)
-            return bool(th.get("logo_want")) != bool(CFG.get("thumb_logo")) or (bool(CFG.get("thumb_logo")) and th.get("logo") == "retry")
+            return (bool(th.get("logo_want")) != bool(CFG.get("thumb_logo"))
+                    or (bool(CFG.get("thumb_logo")) and (th.get("logo") == "retry" or th.get("logo_v") != LOGO_V)))
     return time.time() - e.get("th_try", 0) > 86400
 
 def th_build(it, src_id=None, pin=False):
@@ -1390,7 +1400,7 @@ def th_build(it, src_id=None, pin=False):
         try:
             lp = fetch_logo(it)
             if lp:
-                jpg, logo_state = _with_logo(jpg, lp, CFG["thumb_quality"]), "yes"
+                jpg, logo_state = _with_logo(jpg, lp, CFG["thumb_quality"], thumb=True), "yes"
         except Transient as ex:
             logo_state = "retry"
             log.warning("thumbnail logo for %s not available right now: %s", it.get("title"), ex)
@@ -1406,7 +1416,7 @@ def th_build(it, src_id=None, pin=False):
         cur["th"] = {"file": fname, "bytes": len(jpg), "width": w, "height": h, "same": same,
                      "source": (chosen or {}).get("source") or e.get("source"),
                      "src_id": (chosen or {}).get("src_id") or e.get("src_id"),
-                     "bd_src": e.get("src_id"), "checked": time.time(), "logo_want": want_logo, "logo": logo_state,
+                     "bd_src": e.get("src_id"), "checked": time.time(), "logo_want": want_logo, "logo": logo_state, "logo_v": LOGO_V,
                      **({"pin": True} if pin else {})}
         _bd_store(key, cur)
     log.info("thumbnail: %s -> %dx%d, %.0f KB (%s)", it.get("title"), w, h, len(jpg) / 1024,
@@ -2715,7 +2725,7 @@ async function renderSettings() {
       <label class="chk" style="display:block"><input type="radio" name="o_th" value="0" ${st.options.thumb_different ? "" : "checked"}> The same picture as the backdrop, just smaller</label>
       <label style="margin:12px 0 4px">Logos</label>
       <label class="chk" style="display:block"><input type="checkbox" id="o_logo" ${st.options.cover_logo ? "checked" : ""}> On the full-size collection cover (top-left corner)</label>
-      <label class="chk" style="display:block"><input type="checkbox" id="o_thlogo" ${st.options.thumb_logo ? "checked" : ""}> On thumbnails, for both collections and titles (top-left corner)</label>
+      <label class="chk" style="display:block"><input type="checkbox" id="o_thlogo" ${st.options.thumb_logo ? "checked" : ""}> On thumbnails, for both collections and titles (top-right corner)</label>
       <p style="margin:4px 0 0">Every collection cover also has a thumbnail, made from the same pick so the two always change together. It is the same picture, smaller. To use a different image of that title as the thumbnail, open the list on the Collections tab and choose one. The logo comes from TMDB; titles without one just get the plain picture. Title backgrounds never get a logo.</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px"><button id="o_recheck" ${S.bdOn ? "" : "disabled"}>Apply to stored backdrops (re-check)</button>
         <button id="o_rebuild" ${S.bdOn && st.thumbs_ok ? "" : "disabled"}>Apply to thumbnails (rebuild)</button></div>

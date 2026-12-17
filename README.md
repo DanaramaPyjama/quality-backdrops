@@ -8,6 +8,9 @@
 <summary><strong>Changelog</strong></summary>
 
 **17 December 2026**
+- **Bigger thumbnail logos, top-right:** on thumbnails the logo is larger and sits in the top-right corner, and the empty
+  space around logos is now trimmed so small-looking logos (for example Sword Art Online) show at a proper size.
+  Existing thumbnails with a logo are rebuilt automatically.
 - **Logos on thumbnails:** an option to put the title's logo on collection thumbnails and title thumbnails (never on title backgrounds).
 - **Profiles:** connect more than one AIOMetadata address (its own login, lists and keys). Everything else is shared.
 - **JSON import and export:** choose an AIOMetadata collections export and the app fills in every cover and hero address, ready to import back.
@@ -79,8 +82,9 @@ shown again.
   limit. Changes apply to images fetched from now on; the buttons below the settings update what's already stored.
 - **Title thumbnails:** either a different picture from the backdrop (so a title looks different in a row and on
   its page), or the same picture made smaller.
-- **Logos:** optionally put the title's logo in the top-left corner of the full-size collection cover, and/or on
-  thumbnails (both collection thumbnails and title thumbnails). Titles without a logo get the plain picture, and
+- **Logos:** optionally put the title's logo in the top-left corner of the full-size collection cover, and/or in the
+  top-right corner of thumbnails (both collection thumbnails and title thumbnails; top-right so it doesn't clash with
+  the badge some apps draw top-left). Titles without a logo get the plain picture, and
   title backgrounds never get a logo. Turning the thumbnail option on or off rebuilds the thumbnails you already
   have, keeping the same pictures (and any you picked by hand).
 

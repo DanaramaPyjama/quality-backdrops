@@ -341,10 +341,13 @@ own 48-hour clock), but never a list's cover and thumbnail apart.
   There is no global "different thumbnail" setting for covers, on purpose.
 - **Logo (`COVER_LOGO`):** the full-size cover gets the title's logo in the top-left corner, over a soft
   shadow so it stays readable on bright pictures. The logo is taken from TMDB (English first, then textless,
-  PNG only) and kept in `/data/logos/`. The logo is at most 26% of the width and 20% of the height. Titles with
+  PNG only) and kept in `/data/logos/`. The logo is at most 26% of the width and 20% of the height (its transparent
+  padding is trimmed first). Titles with
   no logo get the plain picture, and the next look for one happens after 3 days.
-- **Logo on thumbnails (`THUMB_LOGO`):** the same logo, in the same corner, on collection thumbnails and on title
-  thumbnails. Title backgrounds (`/background/`) never get one. Switching it rebuilds title thumbnails in the
+- **Logo on thumbnails (`THUMB_LOGO`):** the same logo on collection thumbnails and on title thumbnails, in the
+  **top-right** corner (apps often draw a badge top-left) and larger than on the full-size cover: at most 38% of the
+  width and 30% of the height. The transparent padding many TMDB logos have is trimmed before sizing, so a logo that
+  looks small no longer stays small. Thumbnails built with an earlier layout are rebuilt automatically. Title backgrounds (`/background/`) never get one. Switching it rebuilds title thumbnails in the
   background using the same picture each already has (hand-picked thumbnails stay hand-picked). If TMDB can't be
   reached when a title thumbnail is built, it is built plain and retried on the next pass.
   If TMDB can't be reached when the cover is first built, the plain picture is served and the logo is tried
