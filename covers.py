@@ -30,6 +30,49 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("covers")
 
 # --------------------------------------------------------------------------- config
+# ---- image language and style: textless backdrops, or backdrops with the title text in your language(s)
+_L3 = {"eng": "en", "fra": "fr", "fre": "fr", "deu": "de", "ger": "de", "spa": "es", "ita": "it", "por": "pt", "nld": "nl",
+       "dut": "nl", "swe": "sv", "dan": "da", "nor": "no", "fin": "fi", "pol": "pl", "ces": "cs", "cze": "cs", "hun": "hu",
+       "ell": "el", "gre": "el", "tur": "tr", "rus": "ru", "ukr": "uk", "ara": "ar", "heb": "he", "hin": "hi", "jpn": "ja",
+       "kor": "ko", "zho": "zh", "chi": "zh", "tha": "th", "ind": "id", "vie": "vi"}
+
+def norm_langs(v):
+    """Up to three two-letter language codes, best first. Three-letter codes (TVDB style) are understood."""
+    if isinstance(v, str):
+        v = v.replace(";", ",").split(",")
+    out = []
+    for x in v or []:
+        x = str(x).strip().lower()
+        x = _L3.get(x, x)
+        if len(x) == 2 and x.isalpha() and x not in out:
+            out.append(x)
+    return out[:3] or ["en"]
+
+def img_langs():
+    """The language order used when picking images: yours first, English always last if you did not list it."""
+    l = norm_langs(CFG.get("image_languages"))
+    return l + ([] if "en" in l else ["en"])
+
+def _lang2(v):
+    """An image's language as a two-letter code, or None when it is textless."""
+    v = str(v or "").strip().lower()
+    if v in ("", "00", "xx", "null", "none"):
+        return None
+    return _L3.get(v, v)[:2]
+
+def text_mode():
+    return CFG.get("backdrop_style") == "text"
+
+def style_sig():
+    """What the stored images were chosen for; a change makes them be chosen again."""
+    return "text|" + ",".join(img_langs()) if text_mode() else "textless"
+DEFAULT_SIG = "textless"                              # images stored before this setting existed
+
+def logo_cover():
+    return bool(CFG.get("cover_logo")) and not text_mode()      # a logo on top of a title card would say the title twice
+def logo_thumb():
+    return bool(CFG.get("thumb_logo")) and not text_mode()
+
 ENV_MAP = {
     "MDBLIST_API_KEY": "mdblist_api_key", "TMDB_API_KEY": "tmdb_api_key",
     "TVDB_API_KEY": "tvdb_api_key", "TVDB_PIN": "tvdb_pin", "BASE_URL": "base_url",
@@ -45,7 +88,7 @@ ENV_MAP = {
     "FANART_CLIENT_KEY": "fanart_client_key", "BACKDROP_FANART": "backdrop_fanart",
     "CACHE_MAX_MB": "cache_max_mb", "BACKDROP_MAX_MB": "backdrop_max_mb",
     "BACKDROP_CHECK_HOURS": "backdrop_check_hours", "THUMBS_ENABLED": "thumbs_enabled",
-    "BACKDROP_MAX_WIDTH": "backdrop_max_width", "COVER_MAX_WIDTH": "cover_max_width", "THUMB_WIDTH": "thumb_width", "THUMB_QUALITY": "thumb_quality", "THUMB_DIFFERENT": "thumb_different", "COVER_LOGO": "cover_logo", "THUMB_LOGO": "thumb_logo", "LOGO_CORNER": "logo_corner",
+    "BACKDROP_MAX_WIDTH": "backdrop_max_width", "COVER_MAX_WIDTH": "cover_max_width", "THUMB_WIDTH": "thumb_width", "THUMB_QUALITY": "thumb_quality", "THUMB_DIFFERENT": "thumb_different", "COVER_LOGO": "cover_logo", "THUMB_LOGO": "thumb_logo", "LOGO_CORNER": "logo_corner", "BACKDROP_STYLE": "backdrop_style", "BACKDROP_LANGUAGES": "image_languages",
     "JELLYFIN_URL": "jellyfin_url", "JELLYFIN_USER": "jellyfin_user", "JELLYFIN_PASSWORD": "jellyfin_password",
 }
 
@@ -116,6 +159,8 @@ def load_config():
     cfg["logo_corner"] = str(cfg.get("logo_corner") or "top-right").strip().lower().replace("_", "-")
     if cfg["logo_corner"] not in ("top-right", "top-left", "bottom-right", "bottom-left"):
         cfg["logo_corner"] = "top-right"             # where every logo goes
+    cfg["backdrop_style"] = "text" if str(cfg.get("backdrop_style") or "").strip().lower() == "text" else "textless"
+    cfg["image_languages"] = norm_langs(cfg.get("image_languages"))   # preferred image languages, best first
     cfg.setdefault("thumb_different", True)          # thumbnail = a different picture than the backdrop
     cfg.setdefault("cache_seconds", 900)         # 0 = always revalidate (no-cache)
     cfg.setdefault("min_backdrop_width", 1280)
@@ -218,7 +263,8 @@ class jf_ctx:
         _CTX.pid = self.prev
 
 LOGO_CORNERS = ("top-right", "top-left", "bottom-right", "bottom-left")
-OPT_ENV = {k: CFG.get(k) for k in ("backdrop_max_width", "cover_max_width", "thumb_different", "cover_logo", "thumb_logo", "logo_corner")}   # defaults from env / config
+OPT_ENV = {k: CFG.get(k) for k in ("backdrop_max_width", "cover_max_width", "thumb_different", "cover_logo", "thumb_logo", "logo_corner",
+                                    "backdrop_style", "image_languages")}   # defaults from env / config
 WIDTH_CHOICES = (0, 3840, 2560, 1920, 1280)        # 0 = no limit
 OPT_CHOICES = {"backdrop_max_width": WIDTH_CHOICES, "cover_max_width": WIDTH_CHOICES}
 
@@ -245,6 +291,18 @@ def options_save(body):
     for k in ("thumb_different", "cover_logo", "thumb_logo"):
         if k in body:
             o[k] = bool(body[k])
+    if "backdrop_style" in body:
+        if body["backdrop_style"] not in ("textless", "text"):
+            raise ValueError("backdrop_style must be 'textless' or 'text'")
+        o["backdrop_style"] = body["backdrop_style"]
+    if "image_languages" in body:
+        if not isinstance(body["image_languages"], list) or not body["image_languages"]:
+            raise ValueError("image_languages must be a list of language codes")
+        items = [str(x).strip().lower() for x in body["image_languages"]]
+        bad = [x for x in items if x and not (len(_L3.get(x, x)) == 2 and _L3.get(x, x).isalpha())]
+        if bad:
+            raise ValueError(f"image_languages: use two-letter codes such as en, fr, de (not {bad[0]!r})")
+        o["image_languages"] = norm_langs(items)
     if "logo_corner" in body:
         if body["logo_corner"] not in LOGO_CORNERS:
             raise ValueError(f"logo_corner must be one of {list(LOGO_CORNERS)}")
@@ -253,7 +311,15 @@ def options_save(body):
     SETTINGS["options"] = o
     settings_save()
     apply_options()
-    if ("thumb_logo" in changed or "logo_corner" in changed) and CFG.get("backdrops_enabled"):
+    if "image_languages" in changed:                       # logos are cached per title: choose them again in the new order
+        for f in list(LOGO_DIR.glob("*")):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+    if {"backdrop_style", "image_languages"} & set(changed):
+        CAND_CACHE.clear()
+    if ({"thumb_logo", "logo_corner", "backdrop_style", "image_languages"} & set(changed)) and CFG.get("backdrops_enabled"):
         bd_kick()                                          # title thumbnails are rebuilt with / without the logo
     return {"options": options_view(), "changed": sorted(changed)}
 
@@ -496,9 +562,14 @@ def _pick_and_download(cands, url_of, lang_of, resizable=False):
         cands = _under_max(cands, lambda c: c.get("width", 0), CFG.get("cover_max_width") or 0)
     big = [c for c in cands if c.get("width", 0) >= CFG["min_backdrop_width"]] or cands
     # prefer textless (no title/logo burned in), then English, then best score, then widest
-    big.sort(key=lambda c: (lang_of(c) is None, lang_of(c) in ("en", "eng"),
-                            c.get("vote_average", c.get("score", 0)) or 0, c.get("width", 0)),
-             reverse=True)
+    if text_mode():
+        order = img_langs()
+        rank = lambda c: order.index(_lang2(lang_of(c))) if _lang2(lang_of(c)) in order else len(order) + (0 if lang_of(c) is None else 1)
+        big.sort(key=lambda c: (-rank(c), c.get("vote_average", c.get("score", 0)) or 0, c.get("width", 0)), reverse=True)
+    else:
+        big.sort(key=lambda c: (lang_of(c) is None, lang_of(c) in ("en", "eng"),
+                                c.get("vote_average", c.get("score", 0)) or 0, c.get("width", 0)),
+                 reverse=True)
     try:
         return http_get(url_of(big[0]))
     except Exception as e:
@@ -510,7 +581,7 @@ def tmdb_backdrop(it):
         return None
     try:
         imgs = tmdb_get(f"/{'movie' if it['type'] == 'movie' else 'tv'}/{tmdb}/images",
-                        {"include_image_language": "null,en"})
+                        {"include_image_language": ",".join(img_langs()) + ",null"})
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return None
@@ -808,7 +879,7 @@ def fetch_logo(it):
         none.write_bytes(b"")
         return None
     try:
-        imgs = tmdb_get(f"/{'movie' if it['type'] == 'movie' else 'tv'}/{tmdb}/images", {"include_image_language": "en,null"})
+        imgs = tmdb_get(f"/{'movie' if it['type'] == 'movie' else 'tv'}/{tmdb}/images", {"include_image_language": ",".join(img_langs()) + ",null"})
     except urllib.error.HTTPError as e:
         if e.code == 404:
             none.write_bytes(b"")
@@ -820,7 +891,9 @@ def fetch_logo(it):
     if not logos:
         none.write_bytes(b"")
         return None
-    logos.sort(key=lambda l: (l.get("iso_639_1") == "en", l.get("vote_average") or 0, l.get("width") or 0), reverse=True)
+    order = img_langs()
+    rank = lambda l: order.index(_lang2(l.get("iso_639_1"))) if _lang2(l.get("iso_639_1")) in order else len(order)
+    logos.sort(key=lambda l: (-rank(l), l.get("vote_average") or 0, l.get("width") or 0), reverse=True)
     try:
         data = http_get("https://image.tmdb.org/t/p/original" + logos[0]["file_path"])
         im = Image.open(io.BytesIO(data)).convert("RGBA")
@@ -874,8 +947,8 @@ def cover_outputs(key):
         return None
     if not HAVE_PIL:
         return src, src, "x"
-    tag = hashlib.sha1("|".join(str(x) for x in (st["file"], int(st.get("picked_at", 0)), bool(CFG.get("cover_logo")) and f"{LOGO_V}{CFG['logo_corner']}",
-                       CFG["thumb_width"], CFG["thumb_quality"], st.get("thumb_custom"), bool(CFG.get("thumb_logo")) and f"{LOGO_V}{CFG['logo_corner']}")).encode()).hexdigest()[:10]
+    tag = hashlib.sha1("|".join(str(x) for x in (st["file"], int(st.get("picked_at", 0)), logo_cover() and f"{LOGO_V}{CFG['logo_corner']}",
+                       CFG["thumb_width"], CFG["thumb_quality"], st.get("thumb_custom"), logo_thumb() and f"{LOGO_V}{CFG['logo_corner']}")).encode()).hexdigest()[:10]
     d = OUT / key
     full, thumb, mark = d / f"{tag}_full.jpg", d / f"{tag}_thumb.jpg", d / f"{tag}.plain"
     key_t = f"{key}/{tag}"
@@ -890,7 +963,7 @@ def cover_outputs(key):
                 made_full = None
                 temporary = False
                 lp = None
-                if CFG.get("cover_logo") or CFG.get("thumb_logo"):
+                if logo_cover() or logo_thumb():
                     it = cover_item(key, st.get("item_key") or "")
                     try:
                         lp = fetch_logo(it) if it else None
@@ -900,14 +973,14 @@ def cover_outputs(key):
                     except Exception as ex:
                         log.warning("[%s] logo could not be added: %s", key, ex)
                 try:
-                    if lp and CFG.get("cover_logo"):
+                    if lp and logo_cover():
                         made_full = _with_logo(data, lp)
                 except Exception as ex:
                     log.warning("[%s] logo could not be added: %s", key, ex)
                 cu = ART / st["thumb_custom"] if st.get("thumb_custom") else None
                 tdata = cu.read_bytes() if cu and cu.exists() else _shrink(data)[0]
                 try:
-                    if lp and CFG.get("thumb_logo"):
+                    if lp and logo_thumb():
                         tdata = _with_logo(tdata, lp, CFG["thumb_quality"], thumb=True)
                 except Exception as ex:
                     log.warning("[%s] logo could not be added to the thumbnail: %s", key, ex)
@@ -974,6 +1047,8 @@ def _bd_store(key, e):
         _bd_alias_add(key, e)
 
 def _bd_fresh(e):
+    if e.get("style", DEFAULT_SIG) != style_sig():     # style or languages changed since it was chosen
+        return False
     age = (time.time() - e.get("checked", 0)) / 86400
     if e.get("file"):
         rd = CFG["backdrop_refresh_days"]
@@ -998,7 +1073,7 @@ def tmdb_candidates(it):
         return [], None
     try:
         imgs = tmdb_get(f"/{'movie' if it['type'] == 'movie' else 'tv'}/{tmdb}/images",
-                        {"include_image_language": "null,en"})
+                        {"include_image_language": ",".join(img_langs()) + ",null"})
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return [], tmdb
@@ -1183,7 +1258,18 @@ def bd_choose(cands, primary=None):
     if not ok:
         return None
     ok = _under_max(ok, lambda c: c["width"], CFG.get("backdrop_max_width") or 0)
-    if CFG["backdrop_prefer_textless"]:
+    if text_mode():                                    # your language(s) first, then English, then textless
+        big = [c for c in ok if c["width"] >= 1280]
+        for lg in img_langs():
+            hit = [c for c in big if _lang2(c["lang"]) == lg]
+            if hit:
+                ok = hit
+                break
+        else:
+            tl = [c for c in big if not _lang2(c["lang"])]
+            if tl:
+                ok = tl
+    elif CFG["backdrop_prefer_textless"]:
         tl = [c for c in ok if not c["lang"] and c["width"] >= 1280]
         if tl:
             ok = tl
@@ -1206,13 +1292,14 @@ def bd_fetch(it, force=False):
             return e
         if e and e.get("pin") and e.get("file") and (BD_DIR / e["file"]).exists():
             e["checked"] = time.time()                 # manually pinned: never replaced automatically
+            e["style"] = style_sig()
             _bd_store(key, e)
             return e
         cands, primary, ids = bd_gather(it)
         best = bd_choose(cands, primary)
         base = {"type": it["type"], "title": it.get("title"), "checked": time.time(),
                 "tmdb": ids.get("tmdb") or it.get("tmdb"), "tvdb": ids.get("tvdb") or it.get("tvdb"),
-                "imdb": it.get("imdb")}
+                "imdb": it.get("imdb"), "style": style_sig()}
         if not best:                                   # keep any existing good file
             ne = dict(e or {})
             ne.update(base)
@@ -1341,8 +1428,8 @@ def th_needed(e):
     if th and (BD_DIR / th["file"]).exists():
         if th.get("pin") or th.get("bd_src") == e.get("src_id"):
             # up to date unless the logo setting changed since it was built (or the logo could not be fetched then)
-            return (bool(th.get("logo_want")) != bool(CFG.get("thumb_logo"))
-                    or (bool(CFG.get("thumb_logo")) and (th.get("logo") == "retry" or th.get("logo_v") != LOGO_V
+            return (bool(th.get("logo_want")) != logo_thumb() or th.get("style", DEFAULT_SIG) != style_sig()
+                    or (logo_thumb() and (th.get("logo") == "retry" or th.get("logo_v") != LOGO_V
                                                        or th.get("logo_corner") != CFG["logo_corner"])))
     return time.time() - e.get("th_try", 0) > 86400
 
@@ -1364,7 +1451,7 @@ def th_build(it, src_id=None, pin=False):
     chosen, data, same = None, None, False
     old = e.get("th") or {}
     if (not src_id and old.get("file") and (BD_DIR / old["file"]).exists()
-            and (old.get("pin") or old.get("bd_src") == e.get("src_id"))):
+            and (old.get("pin") or (old.get("bd_src") == e.get("src_id") and old.get("style", DEFAULT_SIG) == style_sig()))):
         # only the logo setting changed: keep the same picture (and a hand pick stays a hand pick)
         if old.get("same"):
             data, same = bd_data, True
@@ -1406,7 +1493,7 @@ def th_build(it, src_id=None, pin=False):
     if data is None:                                   # nothing different available: shrink the backdrop itself
         data, same = bd_data, True
     jpg, w, h = _shrink(data)
-    want_logo, logo_state = bool(CFG.get("thumb_logo")), "off"
+    want_logo, logo_state = logo_thumb(), "off"
     if want_logo:
         logo_state = "none"
         try:
@@ -1428,7 +1515,7 @@ def th_build(it, src_id=None, pin=False):
         cur["th"] = {"file": fname, "bytes": len(jpg), "width": w, "height": h, "same": same,
                      "source": (chosen or {}).get("source") or e.get("source"),
                      "src_id": (chosen or {}).get("src_id") or e.get("src_id"),
-                     "bd_src": e.get("src_id"), "checked": time.time(), "logo_want": want_logo, "logo": logo_state, "logo_v": LOGO_V, "logo_corner": CFG["logo_corner"],
+                     "bd_src": e.get("src_id"), "checked": time.time(), "logo_want": want_logo, "logo": logo_state, "logo_v": LOGO_V, "logo_corner": CFG["logo_corner"], "style": style_sig(),
                      **({"pin": True} if pin else {})}
         _bd_store(key, cur)
     log.info("thumbnail: %s -> %dx%d, %.0f KB (%s)", it.get("title"), w, h, len(jpg) / 1024,
@@ -2236,9 +2323,9 @@ def cover_row(k):
     return {"key": k, "source": list_defs()[k]["source"], "profile": pname, "count": len(load_items(k)),
             "title": st.get("title"), "year": st.get("year"), "item_key": st.get("item_key"),
             "pinned": bool(st.get("pin")), "picked_at": st.get("picked_at"),
-            "thumb_custom": bool(st.get("thumb_custom")), "thumbs": HAVE_PIL, "logo": bool(CFG.get("cover_logo")),
+            "thumb_custom": bool(st.get("thumb_custom")), "thumbs": HAVE_PIL, "logo": logo_cover(),
             "next": None if st.get("pin") or not st.get("picked_at") else st["picked_at"] + PERIOD,
-            "ver": hashlib.sha1(f'{st.get("file")}{st.get("picked_at")}{CFG.get("cover_logo")}{st.get("thumb_custom")}'.encode()).hexdigest()[:8]}
+            "ver": hashlib.sha1(f'{st.get("file")}{st.get("picked_at")}{logo_cover()}{st.get("thumb_custom")}'.encode()).hexdigest()[:8]}
 
 def cover_items(k):
     out = []
@@ -2762,6 +2849,13 @@ async function renderSettings() {
         <select id="o_bd">${wopts(st.options.backdrop_max_width)}</select></label>
       <label>Collections: largest cover width
         <select id="o_cv">${wopts(st.options.cover_max_width)}</select></label>
+      <label style="margin-bottom:4px">Backdrop style</label>
+      <label class="chk" style="display:block"><input type="radio" name="o_style" value="textless" ${st.options.backdrop_style === "text" ? "" : "checked"}> Textless: clean pictures with no title on them (logos can be added below)</label>
+      <label class="chk" style="display:block"><input type="radio" name="o_style" value="text" ${st.options.backdrop_style === "text" ? "checked" : ""}> With text: pictures that have the title on them, in your language (logos are switched off)</label>
+      <div id="o_langs" style="margin:6px 0 10px">
+        <label style="display:block">Image language, best first. Used for the title text in the "With text" style and for the logo overlay. Titles without an image in your first language use the next, then English, then a textless picture.</label>
+        ${[0, 1, 2].map(i => `<select class="o_lang" ${i ? "" : 'title="First choice"'}>${i ? '<option value="">(none)</option>' : ""}${[["en", "English"], ["fr", "French"], ["de", "German"], ["es", "Spanish"], ["it", "Italian"], ["pt", "Portuguese"], ["nl", "Dutch"], ["sv", "Swedish"], ["da", "Danish"], ["no", "Norwegian"], ["fi", "Finnish"], ["pl", "Polish"], ["cs", "Czech"], ["hu", "Hungarian"], ["el", "Greek"], ["tr", "Turkish"], ["ru", "Russian"], ["uk", "Ukrainian"], ["ar", "Arabic"], ["he", "Hebrew"], ["hi", "Hindi"], ["ja", "Japanese"], ["ko", "Korean"], ["zh", "Chinese"], ["th", "Thai"], ["id", "Indonesian"], ["vi", "Vietnamese"]].map(([v, t]) => `<option value="${v}" ${((st.options.image_languages || ["en"])[i] || "") === v ? "selected" : ""}>${t}</option>`).join("")}</select>`).join(" ")}
+      </div>
       <label style="margin-bottom:4px">Title thumbnails</label>
       <label class="chk" style="display:block"><input type="radio" name="o_th" value="1" ${st.options.thumb_different ? "checked" : ""}> A different picture from the backdrop, so the two look distinct</label>
       <label class="chk" style="display:block"><input type="radio" name="o_th" value="0" ${st.options.thumb_different ? "" : "checked"}> The same picture as the backdrop, just smaller</label>
@@ -2879,10 +2973,22 @@ async function renderSettings() {
   const saveOpts = async () => {
     try {
       const r = await api("/api/options", {backdrop_max_width: +$("#o_bd").value, cover_max_width: +$("#o_cv").value,
-        thumb_different: document.querySelector("input[name=o_th]:checked").value === "1", cover_logo: $("#o_logo").checked, thumb_logo: $("#o_thlogo").checked, logo_corner: $("#o_corner").value});
-      toast(r.changed.length ? "Saved. Applies to new downloads; use the buttons to update stored images." : "Saved.");
+        thumb_different: document.querySelector("input[name=o_th]:checked").value === "1", cover_logo: $("#o_logo").checked, thumb_logo: $("#o_thlogo").checked, logo_corner: $("#o_corner").value,
+        backdrop_style: document.querySelector("input[name=o_style]:checked").value,
+        image_languages: [...document.querySelectorAll(".o_lang")].map(x => x.value)});
+      const restyle = r.changed.includes("backdrop_style") || r.changed.includes("image_languages");
+      toast(restyle ? "Saved. Stored backdrops and thumbnails are being chosen again in the background (see Maintenance)."
+            : r.changed.length ? "Saved. Applies to new downloads; use the buttons to update stored images." : "Saved.");
+      syncStyle();
     } catch (e) { toast(e.message, true); }
   };
+  const syncStyle = () => {                          // text pictures carry the title already, so the logo choices are off
+    const text = document.querySelector("input[name=o_style]:checked").value === "text";
+    ["#o_logo", "#o_thlogo", "#o_corner"].forEach(q => $(q).disabled = text);
+  };
+  syncStyle();
+  document.querySelectorAll("input[name=o_style]").forEach(x => x.onchange = saveOpts);
+  document.querySelectorAll(".o_lang").forEach(x => x.onchange = saveOpts);
   $("#o_bd").onchange = $("#o_cv").onchange = saveOpts;
   document.querySelectorAll("input[name=o_th]").forEach(x => x.onchange = saveOpts);
   $("#o_logo").onchange = $("#o_thlogo").onchange = $("#o_corner").onchange = saveOpts;

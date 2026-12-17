@@ -72,6 +72,8 @@ you won't need most of these. Every setting is listed in full under [All variabl
 | `BACKDROP_REFRESH_DAYS` | 30 | How often each title is re-checked for better art (0 = never) |
 | `BACKDROP_CHECK_HOURS` | 6 | How often the worker looks for new work |
 | `BACKDROP_PREFER_TEXTLESS` | true | Textless art always beats art with a title on it |
+| `BACKDROP_STYLE` | textless | `textless`, or `text` to prefer art with the title on it in your language(s) (logos are then off). Also in Settings |
+| `BACKDROP_LANGUAGES` | en | Up to three languages, best first, for example `fr,de,en`. English is added last if you leave it out. Also in Settings |
 | `BACKDROP_FANART` / `BACKDROP_TVDB_MOVIES` | true | Use fanart.tv; compare TVDB artwork for movies |
 | `MIN_BACKDROP_WIDTH` / `IMAGE_SIZE` / `FALLBACK_TO_TMDB` | 1280 / w1280 / true | Older cover settings; `IMAGE_SIZE` sets the default for `COVER_MAX_WIDTH` |
 | `JELLYFIN_URL` / `JELLYFIN_USER` / `JELLYFIN_PASSWORD` | empty | AIOMetadata login, if you'd rather not use the Settings tab |
@@ -212,6 +214,8 @@ Environment variables override the file.
 | `BACKDROP_FANART` | true | Use fanart.tv when `FANART_API_KEY` is set |
 | `BACKDROP_TVDB_MOVIES` | true | Movies: also compare TVDB artwork (found through the IMDb id) |
 | `BACKDROP_PREFER_TEXTLESS` | true | Textless art always beats art with a title on it |
+| `BACKDROP_STYLE` | textless | `textless`, or `text` to prefer art with the title on it in your language(s) (logos are then off). Also in Settings |
+| `BACKDROP_LANGUAGES` | en | Up to three languages, best first, for example `fr,de,en`. English is added last if you leave it out. Also in Settings |
 | `BACKDROP_CACHE_SECONDS` | 86400 | Cache lifetime sent with backdrops |
 | `PORT` | 8099 | |
 
@@ -319,6 +323,26 @@ to always shrink the backdrop instead.
 If a thumbnail hasn't been built yet, `/landscape-thumbs/...` serves the backdrop in the meantime (response header
 `X-Thumb-Fallback: 1`). Thumbnails need Pillow, which the Docker image includes. Without it, thumbnails
 are switched off.
+
+### Backdrop style and image language
+
+By default the best backdrop is a **textless** one: no title burned into the picture. Set `BACKDROP_STYLE=text` (or
+choose **With text** in Settings) to prefer pictures that have the title on them, in your language.
+
+- **`BACKDROP_LANGUAGES`** is an ordered list of up to three two-letter language codes, such as `fr,de,en`. For each
+  title the first language that has a 1280px+ picture wins. If none does, English is tried, then a textless picture, so
+  a title never ends up with nothing. English is added at the end if you leave it out.
+- The same order applies to the "different picture" thumbnails, to pictures chosen for collection covers, and to the
+  **logo** (the logo in your first language is used, otherwise the next, then English). Titles with no match use the
+  best one available.
+- In the with-text style the logo options are switched off, because a logo on a title card would say the title twice.
+- Regions can't be told apart: TMDB, TVDB and fanart.tv label an image with the language only, so Canadian and
+  European French are both `fr`. Three-letter codes from TVDB (`fra`, `deu`) are understood.
+- Changing the style or the languages makes every stored backdrop and thumbnail be chosen again in the background (a
+  run you can follow in Maintenance). Images you picked by hand are never replaced. Changing the languages also
+  discards the cached logos so they are chosen again in the new order.
+- Not every title has a picture in every language. Popular titles usually do; newer or obscure ones often only have
+  English or textless pictures, which is what the fallbacks are for.
 
 ### What the refresh and size settings control
 

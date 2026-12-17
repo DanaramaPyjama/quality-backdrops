@@ -19,6 +19,7 @@ services:
       # COVER_MAX_WIDTH: 1280                 # covers: 0 = original; or 3840, 2560, 1920, 1280
       # THUMB_DIFFERENT: "true"               # false = backdrop thumbnail is the backdrop, made smaller
       # COVER_LOGO: "false"                  # true = title logo in the top-right of full-size collection covers
+      # LOGO_CORNER: "top-right"             # top-right | top-left | bottom-right | bottom-left
       # THUMB_LOGO: "false"                  # true = title logo (top-right) on thumbnails too (collections and titles, never backgrounds)
 
       # --- Public address and admin ----------------------------------------
@@ -45,6 +46,8 @@ services:
       # BACKDROP_FANART: "true"             # use fanart.tv when FANART_API_KEY is set
       # BACKDROP_TVDB_MOVIES: "true"         # movies: also compare TVDB artwork (found via IMDb id)
       # BACKDROP_PREFER_TEXTLESS: "true"     # textless art always beats art with a title on it
+      # BACKDROP_STYLE: "textless"           # or "text": art with the title on it, in the languages below (logos off)
+      # BACKDROP_LANGUAGES: "en"             # up to three, best first, e.g. "fr,de,en"
       # BACKDROP_CACHE_SECONDS: 86400
 
       # --- Lists ------------------------------------------------------------

@@ -8,6 +8,8 @@
 <summary><strong>Changelog</strong></summary>
 
 **17 December 2026**
+- **Backdrop style and image language:** choose textless pictures (as before) or pictures with the title on them, in up to
+  three languages with English as the last fallback. Logos switch off automatically in the with-text style.
 - **Favorites:** a fourth built-in row, the titles marked as favourites on your server, so a watchlist of favourites gets
   its own list, keys and covers.
 - **Choose the logo corner:** one setting for every logo: top-right (default), top-left, bottom-right or bottom-left.
@@ -86,6 +88,14 @@ shown again.
 **Image quality.**
 - **Titles: largest backdrop width** and **Collections: largest cover width**. Pick 4K, 1440p, 1080p, 720p or no
   limit. Changes apply to images fetched from now on; the buttons below the settings update what's already stored.
+- **Backdrop style:** **Textless** (the default) picks clean pictures with no title on them. **With text** picks
+  pictures that have the title on them, in your language, and switches the logo options off (a logo on top of a title
+  card would say the title twice). Changing it picks again for every title in the background; pictures you chose by
+  hand stay as they are.
+- **Image language:** up to three languages, best first, for example French, then German. A title uses the first
+  language it has an image in, then English, then a textless picture. The same order decides which logo is used.
+  Regions (such as Canadian and European French) can't be told apart, because the image sources only label the
+  language.
 - **Title thumbnails:** either a different picture from the backdrop (so a title looks different in a row and on
   its page), or the same picture made smaller.
 - **Logos:** optionally put the title's logo on the full-size collection cover, and/or on thumbnails (both collection
