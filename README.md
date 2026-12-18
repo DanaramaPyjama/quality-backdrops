@@ -50,6 +50,15 @@ lists and collections AIOMetadata gives your Jellyfin apps:
 2. **A rotating cover for each collection.** The image behind a collection's permanent address switches to a
    random title from the lists inside it every 48 hours, and each cover comes with a matching thumbnail.
 
+**In your app.** Here it is in a Jellyfin web app. On the home screen the large background and the Continue watching
+and Upcoming thumbnails come from Quality Backdrops (no episode spoilers):
+
+![Home screen of a Jellyfin web app: a full-size backdrop, then Continue watching and Upcoming rows using our thumbnails](docs/app-home.jpg)
+
+And inside a collection, the collection's backdrop and each list's cover (which rotate) sit above the title thumbnails:
+
+![A collection page: the collection backdrop, rotating list covers, and a Watchlist row of title thumbnails](docs/app-collections.jpg)
+
 **The covers are designed only to work for AIOMetadata collections.** Using them anywhere else (Plex, Emby,
 Kometa and so on) isn't something I've tested or support.
 
