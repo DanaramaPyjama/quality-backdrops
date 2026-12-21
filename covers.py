@@ -88,7 +88,7 @@ ENV_MAP = {
     "FANART_CLIENT_KEY": "fanart_client_key", "BACKDROP_FANART": "backdrop_fanart",
     "CACHE_MAX_MB": "cache_max_mb", "BACKDROP_MAX_MB": "backdrop_max_mb",
     "BACKDROP_CHECK_HOURS": "backdrop_check_hours", "THUMBS_ENABLED": "thumbs_enabled",
-    "BACKDROP_MAX_WIDTH": "backdrop_max_width", "COVER_MAX_WIDTH": "cover_max_width", "THUMB_WIDTH": "thumb_width", "THUMB_QUALITY": "thumb_quality", "THUMB_DIFFERENT": "thumb_different", "COVER_LOGO": "cover_logo", "THUMB_LOGO": "thumb_logo", "LOGO_CORNER": "logo_corner", "BACKDROP_STYLE": "backdrop_style", "BACKDROP_LANGUAGES": "image_languages",
+    "BACKDROP_MAX_WIDTH": "backdrop_max_width", "COVER_MAX_WIDTH": "cover_max_width", "THUMB_WIDTH": "thumb_width", "THUMB_QUALITY": "thumb_quality", "THUMB_DIFFERENT": "thumb_different", "COVER_LOGO": "cover_logo", "THUMB_LOGO": "thumb_logo", "LOGO_CORNER": "logo_corner", "DEBUG_WATERMARK": "debug_watermark", "BACKDROP_STYLE": "backdrop_style", "BACKDROP_LANGUAGES": "image_languages",
     "JELLYFIN_URL": "jellyfin_url", "JELLYFIN_USER": "jellyfin_user", "JELLYFIN_PASSWORD": "jellyfin_password",
 }
 
@@ -155,6 +155,7 @@ def load_config():
     cfg.setdefault("thumb_width", 780)               # thumbnail width in pixels
     cfg.setdefault("thumb_quality", 85)              # JPEG quality of thumbnails
     cfg.setdefault("thumb_logo", False)              # put the title's logo on thumbnails (collections and titles)
+    cfg.setdefault("debug_watermark", False)         # temporary: write the image type across every served image
     cfg.setdefault("cover_logo", False)              # put the title's logo on the full-size cover
     cfg["logo_corner"] = str(cfg.get("logo_corner") or "top-right").strip().lower().replace("_", "-")
     if cfg["logo_corner"] not in ("top-right", "top-left", "bottom-right", "bottom-left"):
@@ -264,7 +265,7 @@ class jf_ctx:
 
 LOGO_CORNERS = ("top-right", "top-left", "bottom-right", "bottom-left")
 OPT_ENV = {k: CFG.get(k) for k in ("backdrop_max_width", "cover_max_width", "thumb_different", "cover_logo", "thumb_logo", "logo_corner",
-                                    "backdrop_style", "image_languages")}   # defaults from env / config
+                                    "backdrop_style", "image_languages", "debug_watermark")}   # defaults from env / config
 WIDTH_CHOICES = (0, 3840, 2560, 1920, 1280)        # 0 = no limit
 OPT_CHOICES = {"backdrop_max_width": WIDTH_CHOICES, "cover_max_width": WIDTH_CHOICES}
 
@@ -288,7 +289,7 @@ def options_save(body):
             if v not in allowed:
                 raise ValueError(f"{k} must be one of {list(allowed)}")
             o[k] = v
-    for k in ("thumb_different", "cover_logo", "thumb_logo"):
+    for k in ("thumb_different", "cover_logo", "thumb_logo", "debug_watermark"):
         if k in body:
             o[k] = bool(body[k])
     if "backdrop_style" in body:
@@ -906,6 +907,28 @@ def fetch_logo(it):
     os.replace(tmp, p)
     return p
 
+def _watermark(data, text):
+    """Debug mode: the image with its type written diagonally across it. Made on the fly, never stored."""
+    if not HAVE_PIL:
+        return data
+    im = Image.open(io.BytesIO(data)).convert("RGBA")
+    W, H = im.size
+    label = text.upper()
+    f100 = ImageFont.load_default(size=100)
+    l, t, r, b = f100.getbbox(label)
+    size = max(14, min(int(100 * (W * 0.78) / max(1, r - l)), int(H * 0.42)))
+    font = ImageFont.load_default(size=size)
+    stroke = max(2, size // 11)
+    l, t, r, b = font.getbbox(label, stroke_width=stroke)
+    layer = Image.new("RGBA", (r - l + 2 * stroke + 8, b - t + 2 * stroke + 8), (0, 0, 0, 0))
+    ImageDraw.Draw(layer).text((stroke + 4 - l, stroke + 4 - t), label, font=font, fill=(255, 255, 255, 235),
+                               stroke_width=stroke, stroke_fill=(220, 0, 0, 235))
+    layer = layer.rotate(math.degrees(math.atan2(H, W)), expand=True, resample=Image.Resampling.BICUBIC)
+    im.alpha_composite(layer, (max(0, (W - layer.width) // 2), max(0, (H - layer.height) // 2)))
+    out = io.BytesIO()
+    im.convert("RGB").save(out, "JPEG", quality=88)
+    return out.getvalue()
+
 LOGO_V = 3                                           # bump when logo size/position rules change: rebuilds thumbnails that have one
 
 def _with_logo(data, logo_path, quality=92, thumb=False, corner=None):
@@ -1341,7 +1364,8 @@ def bd_fetch(it, force=False):
 
 # ---- thumbnails: small, and a different picture from the backdrop
 try:
-    from PIL import Image, ImageFilter
+    from PIL import Image, ImageFilter, ImageDraw, ImageFont
+    import math
     HAVE_PIL = True
 except Exception:                                      # Pillow not installed: thumbnails are disabled
     HAVE_PIL = False
@@ -2886,9 +2910,13 @@ async function renderSettings() {
       <label class="chk" style="display:block"><input type="radio" name="imp_mode" value="empty"> Only fill empty ones, and ones that already point at this app (leave any other address alone)</label>
       <div id="imp_out"></div>
     </div>
+    <div class="card wide form"><h3>Troubleshooting</h3>
+      <label class="chk" style="display:block"><input type="checkbox" id="o_debug" ${st.options.debug_watermark ? "checked" : ""}> Debug mode: write the image type diagonally across every image</label>
+      <p>Each address then shows its own name over the picture (<code>landscape-thumbs</code>, <code>landscape-art</code>, <code>background</code>, <code>collection-hero</code>, <code>collection-covers</code>), so you can see for certain which AIOMetadata field uses which address. Nothing is saved: the marks are added as each image is sent, and they go as soon as you turn this off. Apps may keep the marked images for a while, so hard-reload them afterwards. Leave it off normally.</p>
+    </div>
     <div class="card wide"><h3>URL patterns</h3>
-      <p>Use these in other apps. <code>{type}</code> is <code>movie</code> or <code>series</code>. ${b === location.origin ? "Set <code>BASE_URL</code> so these use your public address." : ""}</p>
-      ${[["Title background", `${b}/background/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}`], ["Title landscape thumbnail", `${b}/landscape-thumbs/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}`], ["Collection hero (full size)", `${b}/collection-hero/<key>.jpg`], ["Collection cover (thumbnail)", `${b}/collection-covers/<key>.jpg`]].map(r => `<div class="pat"><b>${r[0]}</b><code>${esc(r[1])}</code><button class="copybtn" data-copy="${esc(r[1])}">Copy</button></div>`).join("")}
+      <p>Use these in other apps. Landscape art and Episode thumbnail show the same small picture on two addresses, so each AIOMetadata field can have its own and Debug mode can tell them apart. <code>{type}</code> is <code>movie</code> or <code>series</code>. ${b === location.origin ? "Set <code>BASE_URL</code> so these use your public address." : ""}</p>
+      ${[["Title background (AIOMetadata: Background URL Pattern)", `${b}/background/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}`], ["Landscape art (AIOMetadata: Landscape URL Pattern)", `${b}/landscape-art/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}`], ["Episode thumbnail (AIOMetadata: Episode Thumbnail URL Pattern)", `${b}/landscape-thumbs/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}`], ["Collection hero (full size)", `${b}/collection-hero/<key>.jpg`], ["Collection cover (thumbnail)", `${b}/collection-covers/<key>.jpg`]].map(r => `<div class="pat"><b>${r[0]}</b><code>${esc(r[1])}</code><button class="copybtn" data-copy="${esc(r[1])}">Copy</button></div>`).join("")}
       <p style="margin-top:8px">For one title, open it on the Titles tab: its window has the exact backdrop and thumbnail URLs to copy.</p>
     </div>`;
   document.querySelectorAll("#swrap [data-copy]").forEach(x => x.onclick = () => copyText(x.dataset.copy));
@@ -2974,9 +3002,10 @@ async function renderSettings() {
     try {
       const r = await api("/api/options", {backdrop_max_width: +$("#o_bd").value, cover_max_width: +$("#o_cv").value,
         thumb_different: document.querySelector("input[name=o_th]:checked").value === "1", cover_logo: $("#o_logo").checked, thumb_logo: $("#o_thlogo").checked, logo_corner: $("#o_corner").value,
-        backdrop_style: document.querySelector("input[name=o_style]:checked").value,
+        backdrop_style: document.querySelector("input[name=o_style]:checked").value, debug_watermark: $("#o_debug").checked,
         image_languages: [...document.querySelectorAll(".o_lang")].map(x => x.value)});
       const restyle = r.changed.includes("backdrop_style") || r.changed.includes("image_languages");
+      if (r.changed.includes("debug_watermark")) { toast($("#o_debug").checked ? "Debug mode on: images now show their type. Hard-reload your apps. Turn it off when you are done." : "Debug mode off."); return; }
       toast(restyle ? "Saved. Stored backdrops and thumbnails are being chosen again in the background (see Maintenance)."
             : r.changed.length ? "Saved. Applies to new downloads; use the buttons to update stored images." : "Saved.");
       syncStyle();
@@ -2991,7 +3020,7 @@ async function renderSettings() {
   document.querySelectorAll(".o_lang").forEach(x => x.onchange = saveOpts);
   $("#o_bd").onchange = $("#o_cv").onchange = saveOpts;
   document.querySelectorAll("input[name=o_th]").forEach(x => x.onchange = saveOpts);
-  $("#o_logo").onchange = $("#o_thlogo").onchange = $("#o_corner").onchange = saveOpts;
+  $("#o_logo").onchange = $("#o_thlogo").onchange = $("#o_corner").onchange = $("#o_debug").onchange = saveOpts;
   $("#o_recheck").onclick = async () => { try { toast((await api("/api/maint", {action: "recheck_backdrops"})).message); } catch (e) { toast(e.message, true); } };
   $("#o_rebuild").onclick = async () => { try { toast((await api("/api/maint", {action: "rebuild_thumbs"})).message); } catch (e) { toast(e.message, true); } };
   $("#s_load").onclick = loadJf;
@@ -3298,7 +3327,7 @@ function renderCompare() {
       <select id="csort">${[["best", "Best first"], ["res", "Resolution"], ["size", "File size"], ["source", "Source"]].concat(S.mode ? [] : [["inuse", "In use / not in use"]]).map(o => `<option value="${o[0]}" ${S.sort.by === o[0] ? "selected" : ""}>${o[1]}</option>`).join("")}</select>
       <button id="cdir" ${S.sort.by === "best" ? "disabled" : ""}>${S.sort.dir === "asc" ? "\u2191 Ascending" : "\u2193 Descending"}</button>
       <span style="flex:1"></span>
-      ${idUrl("background", d) ? `<span>Copy URL:</span><button class="copybtn" data-copy="${esc(idUrl("background", d))}">Backdrop</button>${d.thumbs ? `<button class="copybtn" data-copy="${esc(idUrl("landscape-thumbs", d))}">Thumbnail</button>` : ""}` : ""}</div>
+      ${idUrl("background", d) ? `<span>Copy URL:</span><button class="copybtn" data-copy="${esc(idUrl("background", d))}">Backdrop</button>${d.thumbs ? `<button class="copybtn" data-copy="${esc(idUrl("landscape-art", d))}">Landscape art</button><button class="copybtn" data-copy="${esc(idUrl("landscape-thumbs", d))}">Thumbnail</button>` : ""}` : ""}</div>
     <div class="cands">${ok.map(c => card(c, d)).join("") || '<p style="color:var(--dim)">No usable 16:9 backdrops found for this title.</p>'}</div>
     ${bad.length ? `<details style="margin-top:14px"><summary style="cursor:pointer;color:var(--dim)">Not 16:9 (cannot be used)</summary><div class="cands" style="margin-top:10px">${bad.map(c => card(c, d)).join("")}</div></details>` : ""}`;
   $("#close").onclick = closeModal;
@@ -3614,7 +3643,7 @@ class BigQueueServer(ThreadingHTTPServer):
     request_queue_size = 256          # the default of 5 drops connections when a page asks for dozens of images at once
     daemon_threads = True
 
-PUBLIC_IMG_PREFIXES = ("/collection-hero/", "/collection-covers/", "/background/", "/landscape-thumbs/")
+PUBLIC_IMG_PREFIXES = ("/collection-hero/", "/collection-covers/", "/background/", "/landscape-thumbs/", "/landscape-art/")
 
 class H(BaseHTTPRequestHandler):
     server_version = "quality-backdrops"
@@ -3796,7 +3825,7 @@ class H(BaseHTTPRequestHandler):
             return self._api("POST", url, parts)
         self._send(404, b"not found")
 
-    def _backdrop(self, url, parts, head, thumb=False):
+    def _backdrop(self, url, parts, head, thumb=False, label="background"):
         q = parse_backdrop_request(parts[1:], urllib.parse.parse_qs(url.query))
         e = bd_resolve(q)
         if e == "ambiguous":
@@ -3810,6 +3839,11 @@ class H(BaseHTTPRequestHandler):
             fallback = True                              # thumbnail not built yet: serve the backdrop meanwhile
         if not f or not f.exists():
             return self._send(404, b"no backdrop", head=head)
+        if CFG.get("debug_watermark"):                   # temporary: label the image with the address that served it
+            size = (th if (thumb and th and not fallback) else e)
+            return self._send(200, _watermark(f.read_bytes(), label), "image/jpeg", head=head, extra={
+                "Cache-Control": "no-store", "X-Debug-Watermark": label,
+                "X-Backdrop-Size": f"{size.get('width')}x{size.get('height')}", "X-Backdrop-Source": str(size.get("source"))})
         etag = '"' + hashlib.sha1((f.name + str(e.get("src_id")) + str((th or {}).get("src_id")) +
                                    str((th or {}).get("checked"))).encode()).hexdigest()[:16] + '"'
         secs = 300 if fallback else CFG["backdrop_cache_seconds"]
@@ -3837,10 +3871,10 @@ class H(BaseHTTPRequestHandler):
                 return self._send(404, b"backdrops disabled", head=head)
             return self._backdrop(url, parts, head)
 
-        if parts[:1] == ["landscape-thumbs"]:
-            if not CFG["backdrops_enabled"]:
+        if parts[:1] in (["landscape-thumbs"], ["landscape-art"]):      # the same small picture on two addresses, so
+            if not CFG["backdrops_enabled"]:                               # each AIOMetadata field can have its own
                 return self._send(404, b"backdrops disabled", head=head)
-            return self._backdrop(url, parts, head, thumb=True)
+            return self._backdrop(url, parts, head, thumb=True, label=parts[0])
 
         if parts[:1] == ["browse"]:
             return self._send(200, BROWSE_HTML.encode(), "text/html; charset=utf-8", head=head,
@@ -3897,6 +3931,9 @@ class H(BaseHTTPRequestHandler):
             if not out:
                 return self._send(503, b"no cover available yet", head=head)
             f = out[1] if thumb else out[0]
+            if CFG.get("debug_watermark"):
+                return self._send(200, _watermark(f.read_bytes(), parts[0]), "image/jpeg", head=head,
+                                  extra={"Cache-Control": "no-store", "X-Debug-Watermark": parts[0]})
             etag = f'"{f.name}-{int(st.get("picked_at", 0))}-{"t" if thumb else "f"}"'
             secs = CFG["cache_seconds"]
             cc = f"public, max-age={secs}" if secs > 0 else "no-cache"

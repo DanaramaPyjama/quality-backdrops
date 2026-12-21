@@ -19,6 +19,7 @@ services:
       # COVER_MAX_WIDTH: 1280                 # covers: 0 = original; or 3840, 2560, 1920, 1280
       # THUMB_DIFFERENT: "true"               # false = backdrop thumbnail is the backdrop, made smaller
       # COVER_LOGO: "false"                  # true = title logo in the top-right of full-size collection covers
+      # DEBUG_WATERMARK: "false"             # true = write each image's type across it, to see which address an app uses
       # LOGO_CORNER: "top-right"             # top-right | top-left | bottom-right | bottom-left
       # THUMB_LOGO: "false"                  # true = title logo (top-right) on thumbnails too (collections and titles, never backgrounds)
 

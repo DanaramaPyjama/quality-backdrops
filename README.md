@@ -7,6 +7,11 @@
 <details>
 <summary><strong>Changelog</strong></summary>
 
+**21 December 2026**
+- **Landscape art address and Debug mode:** a new `/landscape-art/...` address gives the same small picture as
+  `/landscape-thumbs/...`, so AIOMetadata's Landscape and Episode Thumbnail fields can have different addresses. A
+  Debug mode toggle writes each address's name across its images, to confirm which one an app is using.
+
 **17 December 2026**
 - **Backdrop style and image language:** choose textless pictures (as before) or pictures with the title on them, in up to
   three languages with English as the last fallback. Logos switch off automatically in the with-text style.
@@ -136,8 +141,12 @@ addresses into the file. You see a table of what matched, then:
 - Choose whether to replace every address or only fill in empty ones.
 
 **URL patterns.** Copyable patterns to paste into AIOMetadata:
-- **Title background** is AIOMetadata's artwork override for backdrops.
-- **Title landscape thumbnail** is the small version for browse rows.
+- **Title background** goes in AIOMetadata's **Background URL Pattern**, for backdrops.
+- **Landscape art** goes in its **Landscape URL Pattern**, and **Episode thumbnail** in its **Episode Thumbnail URL
+  Pattern**. Both give the same small picture for browse rows, on two different addresses (`/landscape-art/` and
+  `/landscape-thumbs/`), so each AIOMetadata field can have its own and you can tell them apart.
+- Tick **Debug mode** (Settings → Troubleshooting) to write each address's name diagonally across its images, so you can
+  see for certain which AIOMetadata field uses which address. Nothing is saved, and it's off normally.
 - **Collection hero (full size)** is each collection's backdrop, and **Collection cover (thumbnail)** is its cover.
 
 ### Titles

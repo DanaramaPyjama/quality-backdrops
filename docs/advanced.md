@@ -58,7 +58,8 @@ you won't need most of these. Every setting is listed in full under [All variabl
 | `SYNC_HOURS` | 0 | `0` re-reads a list only when its cover rotates; otherwise also every N hours |
 | `BACKDROP_MAX_WIDTH` | 0 | Largest backdrop width: 3840, 2560, 1920, 1280, or `0` for no limit (also in Settings) |
 | `COVER_MAX_WIDTH` | 1280 | Largest cover width, same choices; `0` = original (also in Settings) |
-| `THUMBS_ENABLED` | true | Make small thumbnails at `/landscape-thumbs/...` |
+| `THUMBS_ENABLED` | true | Make small thumbnails at `/landscape-thumbs/...` and `/landscape-art/...` |
+| `DEBUG_WATERMARK` | false | Write the image type diagonally across every image served, to check which address an app uses. Also in Settings → Troubleshooting |
 | `THUMB_DIFFERENT` | true | Backdrop thumbnail is a different picture from the backdrop; `false` = same, smaller (also in Settings) |
 | `COVER_LOGO` | false | Put the title's logo on the full-size cover (also in Settings) |
 | `THUMB_LOGO` | false | Put the title's logo on collection and title thumbnails (also in Settings) |
@@ -204,13 +205,14 @@ Environment variables override the file.
 | `BACKDROP_REFRESH_DAYS` | 30 | How often to re-check each title for better art. `0` means never |
 | `BACKDROP_CHECK_HOURS` | 6 | How often the backdrop worker wakes up to look for new or stale titles |
 | `BACKDROP_MAX_MB` | 0 | Size limit for the backdrop library. Once reached, no new titles are fetched (logged as a warning, shown as `over_limit` in `/backdrops/status`). Backdrops you pick by hand ignore the limit. `0` = unlimited |
-| `THUMBS_ENABLED` | true | Make small thumbnails served at `/landscape-thumbs/...` (see [Best-quality backdrops](#best-quality-backdrops)) |
+| `THUMBS_ENABLED` | true | Make small thumbnails served at `/landscape-thumbs/...` and `/landscape-art/...` (see [Best-quality backdrops](#best-quality-backdrops)) |
+| `DEBUG_WATERMARK` | false | Write the image type diagonally across every image served, to check which address an app uses (nothing is stored). Also in Settings → Troubleshooting |
 | `THUMB_WIDTH` | 780 | Thumbnail width in pixels |
 | `THUMB_QUALITY` | 85 | Thumbnail JPEG quality |
 | `THUMB_DIFFERENT` | true | Backdrop thumbnail is a different picture from the backdrop. `false` just shrinks the backdrop. Also in the Settings tab. (Cover thumbnails are always the same picture; see [Covers](#covers-thumbnails-and-logos)) |
 | `COVER_LOGO` | false | Put the title's logo on the full-size collection cover. Also in the Settings tab |
 | `LOGO_CORNER` | top-right | Which corner every logo goes in: `top-right`, `top-left`, `bottom-right` or `bottom-left`. Also in the Settings tab |
-| `THUMB_LOGO` | false | Put the title's logo on thumbnails, for both collections (`/collection-covers/`) and titles (`/landscape-thumbs/`). Never on `/background/`. Also in the Settings tab |
+| `THUMB_LOGO` | false | Put the title's logo on thumbnails, for both collections (`/collection-covers/`) and titles (`/landscape-thumbs/` and `/landscape-art/`). Never on `/background/`. Also in the Settings tab |
 | `BACKDROP_FANART` | true | Use fanart.tv when `FANART_API_KEY` is set |
 | `BACKDROP_TVDB_MOVIES` | true | Movies: also compare TVDB artwork (found through the IMDb id) |
 | `BACKDROP_PREFER_TEXTLESS` | true | Textless art always beats art with a title on it |
@@ -233,6 +235,7 @@ State and downloaded art live in the `/data` volume.
 | `/rotate/<key>?token=<ADMIN_TOKEN>` | Force a re-roll now |
 | `/background/...` | Best-quality backdrop for a title (see [Best-quality backdrops](#best-quality-backdrops)) |
 | `/landscape-thumbs/...` | Small thumbnail for a title, a different picture from its backdrop (same URL patterns as `/background`) |
+| `/landscape-art/...` | Exactly the same image as `/landscape-thumbs/...`, on its own address |
 | `/backdrops/status` | JSON: backdrop progress, resolution breakdown, disk use |
 | `/backdrops/run?token=<ADMIN_TOKEN>` | Start a backdrop pass now. Add `&force=1` to re-check every title (manual picks are kept) |
 | `/browse` | Browser page for backdrops and covers (needs `ADMIN_TOKEN` to load data) |
@@ -310,9 +313,20 @@ parallel URL.
 | Image | URL | Typical size |
 |---|---|---|
 | Backdrop | `/background/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}` | up to 4K |
-| Thumbnail | `/landscape-thumbs/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}` | 780px wide |
+| Thumbnail (AIOMetadata's Episode Thumbnail URL Pattern) | `/landscape-thumbs/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}` | 780px wide |
+| Landscape art (AIOMetadata's Landscape URL Pattern) | `/landscape-art/{tmdb_id}?type={type}&imdb_id={imdb_id}&tvdb_id={tvdb_id}` | the same image as the thumbnail |
 
-The URL accepts the same forms as `/background`. Use it wherever an app asks for a small landscape image.
+The URLs accept the same forms as `/background`. Use them wherever an app asks for a small landscape image.
+`/landscape-art/` returns exactly the same picture (and the same `ETag`) as `/landscape-thumbs/`. It exists so the
+AIOMetadata Landscape and Episode Thumbnail fields can have different addresses, which makes it possible to tell
+which one an app is really using (see Debug mode below).
+
+**Debug mode.** Turn on `DEBUG_WATERMARK` (Settings → Troubleshooting) and every image is sent with its address name
+written diagonally across it: `landscape-thumbs`, `landscape-art`, `background`, `collection-hero` or
+`collection-covers`. The marks are added as each image is sent, never stored, and responses are `Cache-Control:
+no-store` with an `X-Debug-Watermark` header. Turn it off and the real images return at once. Apps and browsers may keep
+marked (or unmarked) images they fetched earlier, so hard-reload after switching, and remember AIOMetadata caches
+Jellyfin image addresses (see [After changing the image address patterns](#after-changing-the-image-address-patterns-in-aiometadata)).
 
 By default the thumbnail is **a different picture from the backdrop**, so a title looks different on a
 list card than on its detail page. The app picks the next-best textless image and rejects anything that
@@ -414,7 +428,7 @@ address. Covers and backdrops are safe to expose. `/rotate` and `/backdrops/run`
 
 ### Using the images from other web apps
 
-`/collection-hero/...`, `/collection-covers/...`, `/background/...` and `/landscape-thumbs/...` send CORS headers (`Access-Control-Allow-Origin: *`), so a web
+`/collection-hero/...`, `/collection-covers/...`, `/background/...`, `/landscape-thumbs/...` and `/landscape-art/...` send CORS headers (`Access-Control-Allow-Origin: *`), so a web
 app on another address, such as AIOStreams' web client, can load them with `fetch` or a `crossorigin` image
 without a browser error. Nothing under `/api` or `/browse` does, so the management page can't be read from
 another site. If a reverse proxy adds its own CORS headers, make sure it doesn't duplicate them.
